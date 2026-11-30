@@ -9,14 +9,18 @@ import { walletChallenge } from "../middleware/walletAuth";
 import {
   resetCreatorApplications,
   setMetadataPinner,
+  configureMetadataPinnerFromEnv,
   reviewApplication,
   HttpMetadataPinner,
   getApplication,
+  listApplications,
+  submitApplication,
   computeMetadataHash,
   canonicalMetadataBytes,
   sha256Hex,
   verifyMetadataHash,
   CreatorProjectMetadata,
+  CreatorConflictError,
   buildSetWhitelistTx,
   confirmWhitelistForApplication,
   setRegistryWhitelistChecker,
@@ -712,6 +716,199 @@ describe("creator onboarding pipeline (#771)", () => {
         .set("x-wallet-timestamp", timestamp)
         .send(validMetadata)
         .expect(201);
+    });
+  });
+
+  describe("production metadata pinner configuration (#999)", () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+
+    afterEach(() => {
+      process.env.NODE_ENV = originalNodeEnv;
+      setMetadataPinner(null);
+    });
+
+    it("wires and uses a configured production endpoint when approving metadata", async () => {
+      const mockTransport = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>(
+        async () =>
+          new Response(JSON.stringify({ uri: "ipfs://bafyproductionpinnedcid" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      );
+
+      configureMetadataPinnerFromEnv(
+        {
+          NODE_ENV: "production",
+          METADATA_PINNER_URL: "https://pin.heliobond.example/v1/pin",
+          METADATA_PINNER_AUTH_TOKEN: "prod-pin-token",
+          METADATA_PINNER_TIMEOUT_MS: "5000",
+        },
+        mockTransport as unknown as typeof fetch,
+      );
+
+      const created = (await submit(app).expect(201)).body;
+      const approved = await approve(app, created.id);
+
+      expect(approved.body.metadata_uri).toBe("ipfs://bafyproductionpinnedcid");
+      expect(mockTransport).toHaveBeenCalledTimes(1);
+      expect(mockTransport.mock.calls[0][0]).toBe("https://pin.heliobond.example/v1/pin");
+      expect(mockTransport.mock.calls[0][1]?.headers).toEqual({
+        Authorization: "Bearer prod-pin-token",
+        "Content-Type": "application/octet-stream",
+      });
+    });
+
+    it("returns an actionable error on approval in production when pinner is unconfigured", async () => {
+      process.env.NODE_ENV = "production";
+      setMetadataPinner(null);
+
+      const created = (await submit(app).expect(201)).body;
+      await moveToReview(app, created.id);
+
+      const res = await request(app)
+        .patch(`/admin/creators/applications/${created.id}`)
+        .set("Authorization", `Bearer ${ADMIN_KEY}`)
+        .send({ status: "approved" })
+        .expect(503);
+
+      expect(res.body.error.code).toBe("metadata_pinning_not_configured");
+      expect(res.body.error.message).toContain("METADATA_PINNER_URL");
+
+      const stored = getApplication(created.id);
+      expect(stored?.status).toBe("in_review");
+      expect(stored?.metadata_uri).toBeNull();
+      expect(stored?.metadata_hash).toBeNull();
+    });
+  });
+
+  describe("submission idempotency (#1002)", () => {
+    it("returns the original application ID on repeated identical submissions with one key", async () => {
+      const notifySpy = jest.spyOn(notifications, "notify");
+
+      const first = await request(app)
+        .post("/creators/applications")
+        .set("x-wallet-address", WALLET)
+        .set("Idempotency-Key", "submit-key-1")
+        .send(validMetadata)
+        .expect(201);
+
+      const retry = await request(app)
+        .post("/creators/applications")
+        .set("x-wallet-address", WALLET)
+        .set("Idempotency-Key", "submit-key-1")
+        .send({
+          documents: validMetadata.documents,
+          capacity_kw: validMetadata.capacity_kw,
+          location: `  ${validMetadata.location}  `,
+          name: validMetadata.name,
+        })
+        .expect(200);
+
+      expect(retry.headers["idempotent-replayed"]).toBe("true");
+      expect(retry.body.id).toBe(first.body.id);
+      expect(retry.body.wallet).toBe(WALLET);
+      expect(listApplications()).toHaveLength(1);
+      expect(notifySpy).toHaveBeenCalledTimes(1);
+
+      notifySpy.mockRestore();
+    });
+
+    it("returns 409 conflict when reusing a key with different metadata", async () => {
+      const first = await request(app)
+        .post("/creators/applications")
+        .set("x-wallet-address", WALLET)
+        .set("Idempotency-Key", "submit-key-conflict")
+        .send(validMetadata)
+        .expect(201);
+
+      const conflict = await request(app)
+        .post("/creators/applications")
+        .set("x-wallet-address", WALLET)
+        .set("Idempotency-Key", "submit-key-conflict")
+        .send({ ...validMetadata, capacity_kw: 500 })
+        .expect(409);
+
+      expect(conflict.body.error.code).toBe("conflict");
+      expect(listApplications()).toHaveLength(1);
+      expect(getApplication(first.body.id)?.metadata.capacity_kw).toBe(validMetadata.capacity_kw);
+    });
+
+    it("scopes idempotency keys per wallet", async () => {
+      const otherWallet = Keypair.random().publicKey();
+
+      const first = await request(app)
+        .post("/creators/applications")
+        .set("x-wallet-address", WALLET)
+        .set("Idempotency-Key", "shared-client-key")
+        .send(validMetadata)
+        .expect(201);
+
+      const second = await request(app)
+        .post("/creators/applications")
+        .set("x-wallet-address", otherWallet)
+        .set("Idempotency-Key", "shared-client-key")
+        .send(validMetadata)
+        .expect(201);
+
+      expect(second.body.id).not.toBe(first.body.id);
+      expect(listApplications()).toHaveLength(2);
+    });
+
+    it("rejects empty or conflicting idempotency headers and keeps invalid payloads from poisoning keys", async () => {
+      await request(app)
+        .post("/creators/applications")
+        .set("x-wallet-address", WALLET)
+        .set("Idempotency-Key", "   ")
+        .send(validMetadata)
+        .expect(400);
+
+      await request(app)
+        .post("/creators/applications")
+        .set("x-wallet-address", WALLET)
+        .set("Idempotency-Key", "k1")
+        .set("X-Idempotency-Key", "k2")
+        .send(validMetadata)
+        .expect(400);
+
+      // Failed validation must not consume the key.
+      await request(app)
+        .post("/creators/applications")
+        .set("x-wallet-address", WALLET)
+        .set("Idempotency-Key", "retry-after-fix")
+        .send({ ...validMetadata, capacity_kw: -1 })
+        .expect(400);
+
+      const created = await request(app)
+        .post("/creators/applications")
+        .set("x-wallet-address", WALLET)
+        .set("Idempotency-Key", "retry-after-fix")
+        .send(validMetadata)
+        .expect(201);
+
+      expect(created.body.id).toEqual(expect.any(String));
+    });
+
+    it("rejects repeated idempotency header fields", async () => {
+      await request(app)
+        .post("/creators/applications")
+        .set("x-wallet-address", WALLET)
+        .set({ "Idempotency-Key": ["first-key", "second-key"] })
+        .send(validMetadata)
+        .expect(400);
+      expect(listApplications()).toHaveLength(0);
+    });
+
+    it("supports idempotency directly in submitApplication", () => {
+      const app1 = submitApplication(WALLET, validMetadata, { idempotencyKey: "direct-key" });
+      const app2 = submitApplication(WALLET, validMetadata, { idempotencyKey: "direct-key" });
+      expect(app2.id).toBe(app1.id);
+      expect(() =>
+        submitApplication(
+          WALLET,
+          { ...validMetadata, name: "Different Project" },
+          { idempotencyKey: "direct-key" },
+        ),
+      ).toThrow(CreatorConflictError);
     });
   });
 
