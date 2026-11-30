@@ -112,11 +112,13 @@ export const creatorApplicationsRouter = Router();
 creatorApplicationsRouter.use(walletAuth);
 
 function extractIdempotencyKey(req: Request): string | undefined {
-  const rawPrimary = req.headers["idempotency-key"];
-  const rawFallback = req.headers["x-idempotency-key"];
-  if (Array.isArray(rawPrimary) || Array.isArray(rawFallback)) {
+  const primary = req.headersDistinct["idempotency-key"] ?? [];
+  const fallback = req.headersDistinct["x-idempotency-key"] ?? [];
+  if (primary.length > 1 || fallback.length > 1) {
     throw badRequest("Duplicate Idempotency-Key headers are not allowed");
   }
+  const [rawPrimary] = primary;
+  const [rawFallback] = fallback;
   if (
     rawPrimary !== undefined &&
     rawFallback !== undefined &&

@@ -888,6 +888,16 @@ describe("creator onboarding pipeline (#771)", () => {
       expect(created.body.id).toEqual(expect.any(String));
     });
 
+    it("rejects repeated idempotency header fields", async () => {
+      await request(app)
+        .post("/creators/applications")
+        .set("x-wallet-address", WALLET)
+        .set({ "Idempotency-Key": ["first-key", "second-key"] })
+        .send(validMetadata)
+        .expect(400);
+      expect(listApplications()).toHaveLength(0);
+    });
+
     it("supports idempotency directly in submitApplication", () => {
       const app1 = submitApplication(WALLET, validMetadata, { idempotencyKey: "direct-key" });
       const app2 = submitApplication(WALLET, validMetadata, { idempotencyKey: "direct-key" });

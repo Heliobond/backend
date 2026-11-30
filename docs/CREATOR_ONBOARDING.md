@@ -59,12 +59,13 @@ The unsigned transactions encode the registry arguments exactly, in contract ord
 
 `POST /v1/creators/applications` supports an optional `Idempotency-Key` header scoped to the authenticated creator wallet:
 
-- Re-sending the same `Idempotency-Key` with the exact same metadata payload returns `200 OK` (with `Idempotent-Replayed: true`) and the original application record, avoiding duplicate applications on network retries.
+- Re-sending the same `Idempotency-Key` with the same normalized metadata returns `200 OK` (with `Idempotent-Replayed: true`) and the original application record, avoiding duplicate applications on network retries.
 - Reusing an `Idempotency-Key` with different metadata returns `409 conflict` without modifying or replacing the original application.
+- Keys share the lifetime of the in-memory application store and reset on a process restart.
 
 ## Production Metadata Pinning
 
-In `NODE_ENV=production`, `METADATA_PINNER_URL` is required at startup (`initEnv()` / `validateRequiredEnv()`) and wires `HttpMetadataPinner` automatically (with optional `METADATA_PINNER_AUTH_TOKEN` and `METADATA_PINNER_TIMEOUT_MS`). Deterministic stub pinning (`METADATA_PINNER_MODE=deterministic`) is reserved for tests and deliberate local development.
+Configure an HTTPS `METADATA_PINNER_URL` on the service hosting the backend to enable production approval. Startup validates the configured endpoint and wires `HttpMetadataPinner` with the optional `METADATA_PINNER_AUTH_TOKEN` and `METADATA_PINNER_TIMEOUT_MS`. When no provider is configured, the backend starts and approval returns `503 metadata_pinning_not_configured`. Deterministic stub pinning (`METADATA_PINNER_MODE=deterministic`) is reserved for tests and local development.
 
 ## Review Concurrency
 

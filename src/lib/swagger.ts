@@ -682,6 +682,12 @@ export const openApiSpec = {
           200: {
             description:
               "Idempotent replay returning the existing application for the same wallet, key, and payload",
+            headers: {
+              "Idempotent-Replayed": {
+                description: "Present on a successful replay",
+                schema: { type: "string", enum: ["true"] },
+              },
+            },
             content: {
               "application/json": { schema: { $ref: "#/components/schemas/CreatorApplication" } },
             },

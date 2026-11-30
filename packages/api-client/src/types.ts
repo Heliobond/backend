@@ -1355,6 +1355,8 @@ export interface paths {
         /** @description Idempotent replay returning the existing application for the same wallet, key, and payload */
         200: {
           headers: {
+            /** @description Present on a successful replay */
+            "Idempotent-Replayed"?: "true";
             [name: string]: unknown;
           };
           content: {

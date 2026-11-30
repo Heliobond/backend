@@ -83,14 +83,14 @@ describe("Environment Config Module (Issue #272)", () => {
       creatorOnboarding.setMetadataPinner(null);
     });
 
-    it("requires METADATA_PINNER_URL in production", () => {
+    it("allows production startup without enabling creator approvals", () => {
       process.env.ADMIN_SECRET_KEY = "test-secret-key";
       process.env.PROJECT_REGISTRY_CONTRACT_ID = "C1234567890";
       process.env.NODE_ENV = "production";
       delete process.env.METADATA_PINNER_URL;
       delete process.env.METADATA_PINNER_MODE;
 
-      expect(() => validateRequiredEnv()).toThrow(/METADATA_PINNER_URL/);
+      expect(() => validateRequiredEnv()).not.toThrow();
     });
 
     it("rejects METADATA_PINNER_MODE=deterministic in production", () => {
@@ -113,6 +113,13 @@ describe("Environment Config Module (Issue #272)", () => {
 
       process.env.METADATA_PINNER_URL = "https://user:pass@pin.example.com/pin";
       expect(() => validateRequiredEnv()).toThrow(/METADATA_PINNER_URL/);
+
+      process.env.METADATA_PINNER_URL = "http://pin.example.com/pin";
+      expect(() => validateRequiredEnv()).toThrow(/must use HTTPS/);
+
+      process.env.METADATA_PINNER_URL = "https://pin.example.com/pin";
+      process.env.METADATA_PINNER_AUTH_TOKEN = "invalid token";
+      expect(() => validateRequiredEnv()).toThrow(/METADATA_PINNER_AUTH_TOKEN/);
     });
 
     it("wires HttpMetadataPinner on initEnv when production config is valid", async () => {

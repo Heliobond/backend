@@ -349,7 +349,7 @@ export function getMetadataPinner(): MetadataPinner {
 /**
  * Configure the active metadata pinner from validated environment settings (#999).
  *
- * Production requires an HTTP pinning endpoint (`METADATA_PINNER_URL`).
+ * Production approval requires an HTTPS endpoint (`METADATA_PINNER_URL`).
  * Tests and local development preserve the deterministic pinner unless an HTTP
  * endpoint or `METADATA_PINNER_MODE=http` is configured.
  */
@@ -607,7 +607,7 @@ export function submitApplicationWithIdempotency(
     if (existing) {
       if (existing.metadataHash !== payloadHash) {
         throw new CreatorConflictError(
-          `idempotency key "${normalizedKey}" was already used with different application metadata`,
+          "idempotency key was already used with different application metadata",
         );
       }
       const existingApplication = applications.get(existing.applicationId);

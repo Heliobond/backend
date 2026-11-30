@@ -19,7 +19,7 @@ function parseMetadataPinnerMode(raw: string | undefined): MetadataPinnerMode | 
     return normalized;
   }
   throw new Error(
-    `Environment variable METADATA_PINNER_MODE must be one of: ${METADATA_PINNER_MODES.join(", ")}, got "${raw}".`,
+    `Environment variable METADATA_PINNER_MODE must be one of: ${METADATA_PINNER_MODES.join(", ")}.`,
   );
 }
 
@@ -36,7 +36,7 @@ export function validateMetadataPinnerUrl(raw: string): string {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error(`Environment variable METADATA_PINNER_URL is not a valid URL: "${raw}".`);
+    throw new Error("Environment variable METADATA_PINNER_URL is not a valid URL.");
   }
   if (
     (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
@@ -61,8 +61,8 @@ export interface ResolvedMetadataPinnerConfig {
 /**
  * Resolve and validate metadata pinner settings from environment variables (#999).
  *
- * - In production (`NODE_ENV === "production"`), an HTTP pinning endpoint
- *   (`METADATA_PINNER_URL`) is required and deterministic stub mode is rejected.
+ * - In production, a configured endpoint must use HTTPS. With no provider
+ *   configured, the server starts and metadata approval fails closed.
  * - Outside production, `deterministic` mode is preserved for tests and deliberate
  *   local development unless `METADATA_PINNER_URL` or `METADATA_PINNER_MODE=http` is set.
  */
@@ -79,62 +79,50 @@ export function resolveMetadataPinnerConfig(
   if (rawTimeout) {
     if (!/^\d+$/.test(rawTimeout)) {
       throw new Error(
-        `Environment variable METADATA_PINNER_TIMEOUT_MS must be a positive integer, got: "${rawTimeout}".`,
+        "Environment variable METADATA_PINNER_TIMEOUT_MS must be a positive integer.",
       );
     }
     timeoutMs = Number(rawTimeout);
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
       throw new Error(
-        `Environment variable METADATA_PINNER_TIMEOUT_MS must be an integer between 1 and 2147483647, got: "${rawTimeout}".`,
+        "Environment variable METADATA_PINNER_TIMEOUT_MS must be an integer between 1 and 2147483647.",
       );
     }
   }
 
-  if (isProduction) {
-    if (explicitMode === "deterministic") {
-      throw new Error(
-        'Environment variable METADATA_PINNER_MODE="deterministic" is not allowed in production. Configure METADATA_PINNER_URL for an HTTP metadata pinning provider.',
-      );
-    }
-    if (!rawUrl) {
-      throw new Error(
-        "Missing required production environment variable: METADATA_PINNER_URL. Configure an HTTP metadata pinning endpoint before starting in production.",
-      );
-    }
-    return {
-      mode: "http",
-      url: validateMetadataPinnerUrl(rawUrl),
-      authToken,
-      timeoutMs,
-    };
+  if (isProduction && explicitMode === "deterministic") {
+    throw new Error(
+      'Environment variable METADATA_PINNER_MODE="deterministic" is not allowed in production. Configure METADATA_PINNER_URL for an HTTPS metadata pinning provider.',
+    );
   }
 
   if (explicitMode === "deterministic") {
     return { mode: "deterministic", timeoutMs };
   }
 
-  if (explicitMode === "http") {
-    if (!rawUrl) {
+  if (explicitMode === "http" && !rawUrl) {
+    throw new Error(
+      'Missing required environment variable: METADATA_PINNER_URL (required when METADATA_PINNER_MODE="http").',
+    );
+  }
+
+  if (rawUrl) {
+    const url = validateMetadataPinnerUrl(rawUrl);
+    if (isProduction && new URL(url).protocol !== "https:") {
+      throw new Error("Environment variable METADATA_PINNER_URL must use HTTPS in production.");
+    }
+    if (authToken && !/^[A-Za-z0-9._~+/-]+=*$/.test(authToken)) {
       throw new Error(
-        'Missing required environment variable: METADATA_PINNER_URL (required when METADATA_PINNER_MODE="http").',
+        "Environment variable METADATA_PINNER_AUTH_TOKEN must be a valid bearer token.",
       );
     }
     return {
       mode: "http",
-      url: validateMetadataPinnerUrl(rawUrl),
+      url,
       authToken,
       timeoutMs,
     };
   }
 
-  if (rawUrl) {
-    return {
-      mode: "http",
-      url: validateMetadataPinnerUrl(rawUrl),
-      authToken,
-      timeoutMs,
-    };
-  }
-
-  return { mode: "deterministic", timeoutMs };
+  return { mode: isProduction ? "http" : "deterministic", timeoutMs };
 }

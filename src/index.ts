@@ -156,7 +156,7 @@ app.use(prometheusMiddleware);
 app.use(tracingMiddleware);
 app.use(securityHeaders);
 app.use(permissionsHeaders);
-app.use(cors({ origin: corsOrigin }));
+app.use(cors({ origin: corsOrigin, exposedHeaders: ["Idempotent-Replayed"] }));
 app.use(
   compressionMiddleware({
     threshold: parseInt(process.env.COMPRESSION_THRESHOLD ?? "1024", 10),
@@ -417,9 +417,12 @@ function bootstrap(): void {
   if (pinnerConfig.mode === "http" && pinnerConfig.url) {
     logger.info("[startup] creator metadata pinner configured", {
       mode: pinnerConfig.mode,
-      endpoint: pinnerConfig.url,
       timeoutMs: pinnerConfig.timeoutMs,
     });
+  } else if (pinnerConfig.mode === "http") {
+    logger.warn(
+      "[startup] creator approvals are unavailable until METADATA_PINNER_URL is configured",
+    );
   } else {
     logger.info("[startup] creator metadata pinner running in local deterministic mode");
   }
