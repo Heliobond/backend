@@ -647,6 +647,16 @@ export const openApiSpec = {
         summary: "Submit a creator application",
         tags: ["Creators"],
         security: [{ WalletAddress: [] }],
+        parameters: [
+          {
+            name: "Idempotency-Key",
+            in: "header",
+            required: false,
+            schema: { type: "string", minLength: 1, maxLength: 255 },
+            description:
+              "Optional wallet-scoped idempotency key for safely retrying application submissions (#1002).",
+          },
+        ],
         requestBody: {
           required: true,
           content: {
@@ -669,14 +679,22 @@ export const openApiSpec = {
           },
         },
         responses: {
+          200: {
+            description:
+              "Idempotent replay returning the existing application for the same wallet, key, and payload",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/CreatorApplication" } },
+            },
+          },
           201: {
             description: "Application submitted",
             content: {
               "application/json": { schema: { $ref: "#/components/schemas/CreatorApplication" } },
             },
           },
-          400: { description: "Invalid metadata or document URI" },
+          400: { description: "Invalid metadata, document URI, or idempotency key" },
           401: { description: "Missing or invalid wallet authentication" },
+          409: { description: "Idempotency key already used with different application metadata" },
         },
       },
     },

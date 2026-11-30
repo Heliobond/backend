@@ -55,6 +55,17 @@ The unsigned transactions encode the registry arguments exactly, in contract ord
 - **`valid_until`**: pass `whitelist_valid_until` (unix seconds, decimal string or integer) with the admin approval `PATCH`. If it is omitted or `0`, the whitelist is **permanent**: the registry only enforces expiry when `valid_until > 0`. The approval response echoes the encoded value as `set_whitelist_valid_until`.
 - **`maturity_date`**: supply it as a decimal query parameter. It is parsed as an exact u64 (`0`–`18446744073709551615`) and echoed back as a decimal **string**, so values above `Number.MAX_SAFE_INTEGER` are never rounded. Out-of-range or non-integer values return `400`.
 
+## Submission Idempotency
+
+`POST /v1/creators/applications` supports an optional `Idempotency-Key` header scoped to the authenticated creator wallet:
+
+- Re-sending the same `Idempotency-Key` with the exact same metadata payload returns `200 OK` (with `Idempotent-Replayed: true`) and the original application record, avoiding duplicate applications on network retries.
+- Reusing an `Idempotency-Key` with different metadata returns `409 conflict` without modifying or replacing the original application.
+
+## Production Metadata Pinning
+
+In `NODE_ENV=production`, `METADATA_PINNER_URL` is required at startup (`initEnv()` / `validateRequiredEnv()`) and wires `HttpMetadataPinner` automatically (with optional `METADATA_PINNER_AUTH_TOKEN` and `METADATA_PINNER_TIMEOUT_MS`). Deterministic stub pinning (`METADATA_PINNER_MODE=deterministic`) is reserved for tests and deliberate local development.
+
 ## Review Concurrency
 
 Approving pins metadata asynchronously. If another review changes the application while the pin is in flight, only the first transition commits. The losing request returns `409 conflict`, and neither its pinned metadata nor its audit entry is recorded.

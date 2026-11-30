@@ -25,7 +25,7 @@ import {
   getApplication,
   listApplications,
   reviewApplication,
-  submitApplication,
+  submitApplicationWithIdempotency,
   CreatorApplicationStatus,
   confirmWhitelistForApplication,
   reconcileApplicationWhitelist,
@@ -111,6 +111,22 @@ async function notifyStatus(application: CreatorApplication): Promise<void> {
 export const creatorApplicationsRouter = Router();
 creatorApplicationsRouter.use(walletAuth);
 
+function extractIdempotencyKey(req: Request): string | undefined {
+  const rawPrimary = req.headers["idempotency-key"];
+  const rawFallback = req.headers["x-idempotency-key"];
+  if (Array.isArray(rawPrimary) || Array.isArray(rawFallback)) {
+    throw badRequest("Duplicate Idempotency-Key headers are not allowed");
+  }
+  if (
+    rawPrimary !== undefined &&
+    rawFallback !== undefined &&
+    rawPrimary.trim() !== rawFallback.trim()
+  ) {
+    throw badRequest("Conflicting Idempotency-Key and X-Idempotency-Key headers");
+  }
+  return rawPrimary ?? rawFallback;
+}
+
 /** POST /v1/creators/applications — submit project metadata for review. */
 creatorApplicationsRouter.post(
   "/applications",
@@ -118,7 +134,16 @@ creatorApplicationsRouter.post(
     try {
       const wallet = req.walletAddress;
       if (!wallet) throw new ApiError(401, "unauthorized", "Wallet authentication required");
-      const application = submitApplication(wallet, req.body ?? {});
+      const idempotencyKey = extractIdempotencyKey(req);
+      const { application, replayed } = submitApplicationWithIdempotency(wallet, req.body ?? {}, {
+        idempotencyKey,
+      });
+      if (replayed) {
+        auditApplication(req, "creator.application.submit_replayed", application, true);
+        res.set("Idempotent-Replayed", "true");
+        res.status(200).json(application);
+        return;
+      }
       auditApplication(req, "creator.application.submitted", application, true);
       void notifyStatus(application);
       res.status(201).json(application);

@@ -1,5 +1,20 @@
 import dotenv from "dotenv";
 import { logger } from "./lib/logger";
+import {
+  resolveMetadataPinnerConfig,
+  validateMetadataPinnerUrl,
+  METADATA_PINNER_MODES,
+  type MetadataPinnerMode,
+  type ResolvedMetadataPinnerConfig,
+} from "./lib/metadataPinnerConfig";
+
+export {
+  resolveMetadataPinnerConfig,
+  validateMetadataPinnerUrl,
+  METADATA_PINNER_MODES,
+  type MetadataPinnerMode,
+  type ResolvedMetadataPinnerConfig,
+};
 
 dotenv.config();
 
@@ -213,6 +228,12 @@ function buildConfig() {
     WEBHOOK_CLEANUP_INTERVAL_MS: numEnv("WEBHOOK_CLEANUP_INTERVAL_MS", 3_600_000),
     WEBHOOK_STALE_THRESHOLD_MS: numEnv("WEBHOOK_STALE_THRESHOLD_MS", 86_400_000),
     VAULT_EVENT_INDEXER_MAX_EVENTS: positiveIntEnv("VAULT_EVENT_INDEXER_MAX_EVENTS", 1000),
+
+    /** Creator metadata pinning (#999) */
+    METADATA_PINNER_MODE: optionalEnv("METADATA_PINNER_MODE", ""),
+    METADATA_PINNER_URL: optionalEnv("METADATA_PINNER_URL", ""),
+    METADATA_PINNER_AUTH_TOKEN: optionalEnv("METADATA_PINNER_AUTH_TOKEN", ""),
+    METADATA_PINNER_TIMEOUT_MS: numEnv("METADATA_PINNER_TIMEOUT_MS", 30_000),
   } as const;
 }
 
@@ -236,6 +257,7 @@ export function validateRequiredEnv(): void {
   // built once at import time and coerces unknown values to the default, so
   // validating it would never see a bad value.
   validateEnvValue("STELLAR_NETWORK", process.env.STELLAR_NETWORK || "", STELLAR_NETWORKS);
+  resolveMetadataPinnerConfig(process.env);
 }
 
 /**
@@ -251,6 +273,11 @@ export function initEnv() {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { loadApiKeysFromEnv } = require("./lib/apiKeyRoles");
   loadApiKeysFromEnv();
+
+  // Wire the production/configured metadata pinner at startup (#999)
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { configureMetadataPinnerFromEnv } = require("./lib/creatorOnboarding");
+  configureMetadataPinnerFromEnv();
 
   return buildConfig();
 }

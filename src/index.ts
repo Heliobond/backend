@@ -2,7 +2,7 @@ import express from "express";
 import cors from "cors";
 import cron, { ScheduledTask } from "node-cron";
 import * as grpc from "@grpc/grpc-js";
-import { config, initEnv } from "./config";
+import { config, initEnv, resolveMetadataPinnerConfig } from "./config";
 import { getTotalProjects } from "./lib/registry";
 import swaggerUi from "swagger-ui-express";
 import iotRouter from "./routes/iot";
@@ -413,6 +413,16 @@ export { app };
  */
 function bootstrap(): void {
   initEnv();
+  const pinnerConfig = resolveMetadataPinnerConfig(process.env);
+  if (pinnerConfig.mode === "http" && pinnerConfig.url) {
+    logger.info("[startup] creator metadata pinner configured", {
+      mode: pinnerConfig.mode,
+      endpoint: pinnerConfig.url,
+      timeoutMs: pinnerConfig.timeoutMs,
+    });
+  } else {
+    logger.info("[startup] creator metadata pinner running in local deterministic mode");
+  }
 
   // ── Process-level error handlers (#694) ──────────────────────────────────────
   // These handlers must be registered early (before any async work) to catch

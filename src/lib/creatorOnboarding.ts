@@ -30,6 +30,12 @@ import {
 } from "@stellar/stellar-sdk";
 import { networkPassphrase } from "./stellar";
 import { config } from "../config";
+import {
+  DEFAULT_METADATA_PINNER_TIMEOUT_MS,
+  ResolvedMetadataPinnerConfig,
+  resolveMetadataPinnerConfig,
+  validateMetadataPinnerUrl,
+} from "./metadataPinnerConfig";
 
 export type CreatorApplicationStatus = "submitted" | "in_review" | "approved" | "rejected";
 export type WhitelistConfirmationStatus = "unconfirmed" | "confirmed";
@@ -109,7 +115,7 @@ async function waitForPin<T>(
 }
 
 /** Default overall deadline for a metadata pinning request (#1001). */
-export const DEFAULT_METADATA_PIN_TIMEOUT_MS = 30_000;
+export const DEFAULT_METADATA_PIN_TIMEOUT_MS = DEFAULT_METADATA_PINNER_TIMEOUT_MS;
 
 export class CreatorApplicationNotFoundError extends Error {
   constructor(id: string) {
@@ -236,15 +242,21 @@ class DeterministicMetadataPinner implements MetadataPinner {
     if (options?.signal?.aborted) {
       throw pinCancelled();
     }
+    // #999: refuse to emit non-retrievable stub URIs in production.
+    if ((process.env.NODE_ENV || "").trim().toLowerCase() === "production") {
+      throw new CreatorProviderError(
+        "metadata_pinning_not_configured",
+        "Metadata pinning is not configured for production: set METADATA_PINNER_URL or configure an HttpMetadataPinner before approving applications",
+      );
+    }
     return { uri: `ipfs://${sha256Hex(bytes)}` };
   }
 }
 
 /**
- * Provider hook for a real pinning service. Deliberately not wired in by
- * default: tests and local dev use the deterministic stub above. Supply a
- * `fetch`-compatible transport and endpoint, then `setMetadataPinner(new
- * HttpMetadataPinner(...))` at startup.
+ * Provider hook for a real pinning service. Configured at startup via
+ * `configureMetadataPinnerFromEnv` when `METADATA_PINNER_URL` is set, or
+ * installed manually with `setMetadataPinner(new HttpMetadataPinner(...))`.
  *
  * #1001: every request is bounded by an overall deadline (`timeoutMs`,
  * default 30s) and honours a caller `AbortSignal`. A stalled transport
@@ -252,14 +264,20 @@ class DeterministicMetadataPinner implements MetadataPinner {
  * hanging the approval request.
  */
 export class HttpMetadataPinner implements MetadataPinner {
+  private readonly endpoint: string;
+  private readonly headers: Record<string, string>;
+
   constructor(
-    private readonly endpoint: string,
+    endpoint: string,
     private readonly transport: typeof fetch = fetch,
     private readonly timeoutMs: number = DEFAULT_METADATA_PIN_TIMEOUT_MS,
+    headers: Record<string, string> = {},
   ) {
+    this.endpoint = validateMetadataPinnerUrl(endpoint);
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
       throw new RangeError("metadata pinning timeout must be a positive timer duration");
     }
+    this.headers = { ...headers };
   }
 
   async pin(bytes: Buffer, options?: { signal?: AbortSignal }): Promise<{ uri: string }> {
@@ -281,7 +299,7 @@ export class HttpMetadataPinner implements MetadataPinner {
         async () => {
           const res = await this.transport(this.endpoint, {
             method: "POST",
-            headers: { "Content-Type": "application/octet-stream" },
+            headers: { ...this.headers, "Content-Type": "application/octet-stream" },
             body: bytes,
             signal: controller.signal,
           });
@@ -326,6 +344,29 @@ export function setMetadataPinner(pinner: MetadataPinner | null): void {
 
 export function getMetadataPinner(): MetadataPinner {
   return activePinner;
+}
+
+/**
+ * Configure the active metadata pinner from validated environment settings (#999).
+ *
+ * Production requires an HTTP pinning endpoint (`METADATA_PINNER_URL`).
+ * Tests and local development preserve the deterministic pinner unless an HTTP
+ * endpoint or `METADATA_PINNER_MODE=http` is configured.
+ */
+export function configureMetadataPinnerFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  transport: typeof fetch = fetch,
+): ResolvedMetadataPinnerConfig {
+  const resolved = resolveMetadataPinnerConfig(env);
+  if (resolved.mode === "http" && resolved.url) {
+    const headers: Record<string, string> = resolved.authToken
+      ? { Authorization: `Bearer ${resolved.authToken}` }
+      : {};
+    setMetadataPinner(new HttpMetadataPinner(resolved.url, transport, resolved.timeoutMs, headers));
+  } else {
+    setMetadataPinner(null);
+  }
+  return resolved;
 }
 
 // ── Validation ───────────────────────────────────────────────────────────────
@@ -492,14 +533,90 @@ export function isReadyForRegistration(app: CreatorApplication): boolean {
   );
 }
 
+export const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
+
+interface IdempotentSubmissionRecord {
+  applicationId: string;
+  metadataHash: string;
+}
+
+/**
+ * Wallet-scoped submission idempotency index (#1002):
+ * wallet -> idempotencyKey -> { applicationId, metadataHash }.
+ */
+const idempotentSubmissions = new Map<string, Map<string, IdempotentSubmissionRecord>>();
+
+function normalizeIdempotencyKey(raw: string): string {
+  if (typeof raw !== "string") {
+    throw new CreatorValidationError("idempotency key must be a non-empty string");
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new CreatorValidationError("idempotency key must be a non-empty string");
+  }
+  if (trimmed.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    throw new CreatorValidationError(
+      `idempotency key must be no longer than ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`,
+    );
+  }
+  if (/[\r\n\0]/.test(trimmed)) {
+    throw new CreatorValidationError("idempotency key contains invalid characters");
+  }
+  return trimmed;
+}
+
+export interface SubmitApplicationOptions {
+  idempotencyKey?: string;
+}
+
+export interface SubmitApplicationResult {
+  application: CreatorApplication;
+  replayed: boolean;
+}
+
 export function resetCreatorApplications(): void {
   applications.clear();
   revisions.clear();
+  idempotentSubmissions.clear();
   activeWhitelistChecker = async () => false;
 }
 
-export function submitApplication(wallet: string, input: unknown): CreatorApplication {
+/**
+ * Submit a creator application with optional wallet-scoped idempotency (#1002).
+ *
+ * When `options.idempotencyKey` is supplied:
+ * - Retrying with the same wallet, key, and canonical metadata returns the
+ *   original application (`replayed: true`) with the same `id`.
+ * - Reusing the key with different metadata throws `CreatorConflictError` (409)
+ *   rather than silently creating or replacing an application.
+ */
+export function submitApplicationWithIdempotency(
+  wallet: string,
+  input: unknown,
+  options?: SubmitApplicationOptions,
+): SubmitApplicationResult {
   const metadata = validateApplicationMetadata(input);
+
+  let normalizedKey: string | undefined;
+  let payloadHash: string | undefined;
+  if (options?.idempotencyKey !== undefined) {
+    normalizedKey = normalizeIdempotencyKey(options.idempotencyKey);
+    payloadHash = computeMetadataHash(metadata).hash;
+
+    const existing = idempotentSubmissions.get(wallet)?.get(normalizedKey);
+    if (existing) {
+      if (existing.metadataHash !== payloadHash) {
+        throw new CreatorConflictError(
+          `idempotency key "${normalizedKey}" was already used with different application metadata`,
+        );
+      }
+      const existingApplication = applications.get(existing.applicationId);
+      if (existingApplication) {
+        return { application: existingApplication, replayed: true };
+      }
+    }
+  }
+
   const now = new Date().toISOString();
   const application: CreatorApplication = {
     id: randomUUID(),
@@ -521,7 +638,25 @@ export function submitApplication(wallet: string, input: unknown): CreatorApplic
     ready_for_registration: false,
   };
   applications.set(application.id, application);
-  return application;
+
+  if (normalizedKey !== undefined && payloadHash !== undefined) {
+    let walletKeys = idempotentSubmissions.get(wallet);
+    if (!walletKeys) {
+      walletKeys = new Map<string, IdempotentSubmissionRecord>();
+      idempotentSubmissions.set(wallet, walletKeys);
+    }
+    walletKeys.set(normalizedKey, { applicationId: application.id, metadataHash: payloadHash });
+  }
+
+  return { application, replayed: false };
+}
+
+export function submitApplication(
+  wallet: string,
+  input: unknown,
+  options?: SubmitApplicationOptions,
+): CreatorApplication {
+  return submitApplicationWithIdempotency(wallet, input, options).application;
 }
 
 export function getApplication(id: string): CreatorApplication | undefined {
