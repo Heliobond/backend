@@ -18,6 +18,8 @@
 import { config } from "../config";
 import { tracer } from "./tracer";
 
+export const TELEMETRY_PATHS = ["/v1/telemetry", "/api/telemetry"];
+
 // ── Schemas ─────────────────────────────────────────────────────────────────
 
 /** A frontend runtime/Soroban error report. */

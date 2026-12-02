@@ -1,4 +1,4 @@
-import express, { Request, Response, NextFunction, Router, RequestHandler } from "express";
+import express, { Request, Response, Router, RequestHandler } from "express";
 import { config } from "../config";
 import { errorBody } from "../middleware/errors";
 import { telemetryLimiter } from "../middleware/rateLimit";
@@ -20,26 +20,19 @@ import {
  * Accepts:
  *  - `text/plain` — the browser sends a JSON string via `navigator.sendBeacon`
  *    with a `text/plain` Blob, so the JSON parser is applied here;
- *  - `application/json` — parsed by the global `express.json()` middleware.
+ *  - `application/json` — parsed before the global JSON middleware with the telemetry size limit.
  *
  * Responds `204 No Content` on success, `400` for schema failures or malformed
  * JSON, `413` when the body exceeds `TELEMETRY_BODY_SIZE_LIMIT`, and `415` for
  * unsupported content types.
  */
-const MAX_TELEMETRY_BODY_BYTES = parseByteSize(config.TELEMETRY_BODY_SIZE_LIMIT);
-
-function telemetryBodyLimit(req: Request, res: Response, next: NextFunction): void {
-  const raw = req.headers["content-length"];
-  if (raw !== undefined) {
-    const length = Number(raw);
-    if (Number.isFinite(length) && length > MAX_TELEMETRY_BODY_BYTES) {
-      frontendTelemetryRejectionsTotal.inc({ reason: "size" });
-      res.status(413).json(errorBody("payload_too_large", "Request body is too large"));
-      return;
-    }
-  }
-  next();
-}
+export const telemetryJsonParser = express.json({
+  limit: Math.min(
+    parseByteSize(config.BODY_SIZE_LIMIT),
+    parseByteSize(config.TELEMETRY_BODY_SIZE_LIMIT),
+  ),
+  strict: false,
+});
 
 /** `text/plain` bodies arrive as a string; application/json is already parsed. */
 function parseTelemetryBody(body: unknown): unknown {
@@ -62,8 +55,9 @@ export function createTelemetryRouter(limiter: RequestHandler = telemetryLimiter
     limit: config.TELEMETRY_BODY_SIZE_LIMIT,
   });
 
-  router.post("/", limiter, telemetryBodyLimit, textParser, (req: Request, res: Response) => {
-    if (!req.is("application/json") && !req.is("text/plain")) {
+  router.post("/", limiter, textParser, (req: Request, res: Response) => {
+    const mediaType = req.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    if (mediaType !== "application/json" && mediaType !== "text/plain") {
       frontendTelemetryRejectionsTotal.inc({ reason: "unsupported_content" });
       res
         .status(415)
@@ -71,7 +65,7 @@ export function createTelemetryRouter(limiter: RequestHandler = telemetryLimiter
       return;
     }
 
-    const parsed = parseTelemetryBody(req.body);
+    const parsed = mediaType === "text/plain" ? parseTelemetryBody(req.body) : req.body;
     if (parsed === undefined || parsed === null) {
       frontendTelemetryRejectionsTotal.inc({
         reason: parsed === null ? "schema" : "malformed_json",

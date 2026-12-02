@@ -166,34 +166,72 @@ describe("getPendingWithdrawals()", () => {
     });
     const [sql, params] = query.mock.calls[0];
     expect(params).toEqual([ADDRESS, 11]);
-    expect(sql).toContain("ROW_NUMBER() OVER (PARTITION BY shares ORDER BY ts ASC, tx_hash ASC)");
+    expect(sql).toContain(
+      "ROW_NUMBER() OVER (PARTITION BY shares ORDER BY ledger, ts, tx_hash, event_index)",
+    );
     expect(sql).toContain("WHERE q.rn > COALESCE(c.n, 0)");
     expect(sql).toContain("FROM pending");
-    expect(sql).toMatch(/ORDER BY pending\.ts DESC, pending\.tx_hash DESC, pending\.event_index DESC\s+LIMIT \$2/);
+    expect(sql).toMatch(
+      /ORDER BY pending\.ts DESC, pending\.tx_hash DESC, pending\.event_index DESC\s+LIMIT \$2/,
+    );
   });
 
-  it("continues after the last pending withdrawal cursor", async () => {
+  it("continues after a pending withdrawal sharing its transaction with another row", async () => {
     query.mockResolvedValueOnce({
       rows: [
-        { ledger: "9", tx_hash: "q2", address: ADDRESS, usdc: "12", shares: "5", ts: "78", event_index: 0 },
-        { ledger: "8", tx_hash: "q1", address: ADDRESS, usdc: "10", shares: "5", ts: "77", event_index: 0 },
+        {
+          ledger: "9",
+          tx_hash: "q1",
+          address: ADDRESS,
+          usdc: "12",
+          shares: "5",
+          ts: "78",
+          event_index: 2,
+        },
+        {
+          ledger: "9",
+          tx_hash: "q1",
+          address: ADDRESS,
+          usdc: "10",
+          shares: "5",
+          ts: "78",
+          event_index: 1,
+        },
       ],
     });
     const first = await indexer.getPendingWithdrawals(ADDRESS, null, 1);
-    expect(first.withdrawals.map((item) => item.tx_hash)).toEqual(["q2"]);
+    expect(first.withdrawals.map((item) => item.usdc)).toEqual([12]);
     expect(first.next_cursor).not.toBeNull();
 
     query.mockResolvedValueOnce({
       rows: [
-        { ledger: "8", tx_hash: "q1", address: ADDRESS, usdc: "10", shares: "5", ts: "77", event_index: 0 },
+        {
+          ledger: "9",
+          tx_hash: "q1",
+          address: ADDRESS,
+          usdc: "10",
+          shares: "5",
+          ts: "78",
+          event_index: 1,
+        },
       ],
     });
     const second = await indexer.getPendingWithdrawals(ADDRESS, first.next_cursor, 1);
-    expect(second.withdrawals.map((item) => item.tx_hash)).toEqual(["q1"]);
+    expect(second.withdrawals.map((item) => item.usdc)).toEqual([10]);
     expect(second.next_cursor).toBeNull();
-    expect(query.mock.calls[1][1]).toEqual([ADDRESS, 78, "q2", 0, 2]);
+    expect(query.mock.calls[1][1]).toEqual([ADDRESS, 78, "q1", 2, 2]);
     expect(query.mock.calls[1][0]).toContain(
       "(pending.ts, pending.tx_hash, pending.event_index) < ($2, $3, $4)",
     );
+  });
+
+  it("rejects a cursor whose event index cannot be stored in PostgreSQL", async () => {
+    const cursor = Buffer.from(
+      JSON.stringify({ ts: 78, txHash: "q1", eventIndex: 2 ** 31 }),
+    ).toString("base64");
+    await expect(indexer.getPendingWithdrawals(ADDRESS, cursor)).rejects.toMatchObject({
+      status: 400,
+    });
+    expect(query).not.toHaveBeenCalled();
   });
 });

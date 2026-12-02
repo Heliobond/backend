@@ -3,7 +3,7 @@ import { withRpcConnection } from "./stellar";
 import { logger } from "./logger";
 import { pool } from "./db";
 import { config } from "../config";
-import { ApiError } from "../middleware/errors";
+import { ApiError, badRequest } from "../middleware/errors";
 import { linkProjectToApplication, confirmWhitelistForWallet } from "./creatorOnboarding";
 
 export type VaultEventType =
@@ -405,9 +405,7 @@ function encodeCursor(event: PersistedVaultEvent): string {
 }
 
 function encodeCursorPosition(ts: number, txHash: string, eventIndex: number): string {
-  return Buffer.from(
-    JSON.stringify({ ts, txHash, eventIndex }),
-  ).toString("base64");
+  return Buffer.from(JSON.stringify({ ts, txHash, eventIndex })).toString("base64");
 }
 
 export class EventIndexer {
@@ -711,18 +709,30 @@ export class EventIndexer {
   ): Promise<PendingWithdrawalPage> {
     this.requirePersistence();
     const decoded = decodeCursor(cursor);
+    if (
+      cursor !== null &&
+      (!decoded ||
+        !Number.isSafeInteger(decoded.ts) ||
+        decoded.ts < 0 ||
+        !decoded.txHash ||
+        decoded.txHash.length > 128 ||
+        !Number.isInteger(decoded.eventIndex) ||
+        decoded.eventIndex < 0 ||
+        decoded.eventIndex > 2147483647)
+    ) {
+      throw badRequest("Invalid pending withdrawal cursor");
+    }
     const params: unknown[] = [address.trim()];
     let cursorFilter = "";
     if (decoded) {
       params.push(decoded.ts, decoded.txHash, decoded.eventIndex);
-      cursorFilter =
-        `AND (pending.ts, pending.tx_hash, pending.event_index) < ($2, $3, $4)`;
+      cursorFilter = `AND (pending.ts, pending.tx_hash, pending.event_index) < ($2, $3, $4)`;
     }
     params.push(limit + 1);
     const res = await pool.query(
       `WITH queued AS (
-         SELECT ledger, tx_hash, address, usdc, shares, ts,
-                ROW_NUMBER() OVER (PARTITION BY shares ORDER BY ts ASC, tx_hash ASC) AS rn
+         SELECT ledger, tx_hash, event_index, address, usdc, shares, ts,
+                ROW_NUMBER() OVER (PARTITION BY shares ORDER BY ledger, ts, tx_hash, event_index) AS rn
          FROM vault_events WHERE address = $1 AND type = 'WithdrawQueued'
        ), claimed AS (
          SELECT shares, COUNT(*) AS n
@@ -730,7 +740,7 @@ export class EventIndexer {
          GROUP BY shares
        ), pending AS (
          SELECT q.ledger, q.tx_hash, q.address, q.usdc, q.shares, q.ts,
-                0 AS event_index
+                q.event_index
          FROM queued q LEFT JOIN claimed c ON c.shares = q.shares
          WHERE q.rn > COALESCE(c.n, 0)
        )
@@ -764,9 +774,7 @@ export class EventIndexer {
         ts: row.ts,
       })),
       next_cursor:
-        hasMore && last
-          ? encodeCursorPosition(last.ts, last.tx_hash, last.event_index)
-          : null,
+        hasMore && last ? encodeCursorPosition(last.ts, last.tx_hash, last.event_index) : null,
     };
   }
 

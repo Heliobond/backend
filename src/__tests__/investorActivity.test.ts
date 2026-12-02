@@ -83,10 +83,13 @@ describe("GET /v1/investors/:address/pending-withdrawals", () => {
     expect(getPending).toHaveBeenCalledWith(ADDRESS, "abc", 2);
   });
 
-  it.each(["0", "201", "abc", "1.5", "-3"])("rejects limit=%s with 400", async (limit) => {
-    await request(app)
-      .get(`/v1/investors/${ADDRESS}/pending-withdrawals?limit=${limit}`)
-      .expect(400);
-    expect(getPending).not.toHaveBeenCalled();
-  });
+  it.each(["0", "201", "abc", "1.5", "-3", "0x10", "1&limit=2"])(
+    "rejects limit=%s with 400",
+    async (limit) => {
+      await request(app)
+        .get(`/v1/investors/${ADDRESS}/pending-withdrawals?limit=${limit}`)
+        .expect(400);
+      expect(getPending).not.toHaveBeenCalled();
+    },
+  );
 });

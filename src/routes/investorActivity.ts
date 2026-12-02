@@ -63,13 +63,15 @@ router.get(
       if (cursorRaw !== undefined && typeof cursorRaw !== "string") {
         throw badRequest("cursor must be a string");
       }
-      const cursor = typeof cursorRaw === "string" && cursorRaw.trim() ? cursorRaw.trim() : null;
+      const cursor = cursorRaw?.trim() ?? null;
 
       const limitRaw = req.query.limit;
       let limit = DEFAULT_PENDING_WITHDRAWALS_LIMIT;
       if (limitRaw !== undefined) {
         const parsed = Number(limitRaw);
         if (
+          typeof limitRaw !== "string" ||
+          !/^\d+$/.test(limitRaw) ||
           !Number.isInteger(parsed) ||
           parsed < 1 ||
           parsed > MAX_PENDING_WITHDRAWALS_LIMIT
