@@ -1333,7 +1333,10 @@ export interface paths {
     post: {
       parameters: {
         query?: never;
-        header?: never;
+        header?: {
+          /** @description Optional wallet-scoped idempotency key for safely retrying application submissions (#1002). */
+          "Idempotency-Key"?: string;
+        };
         path?: never;
         cookie?: never;
       };
@@ -1349,6 +1352,17 @@ export interface paths {
         };
       };
       responses: {
+        /** @description Idempotent replay returning the existing application for the same wallet, key, and payload */
+        200: {
+          headers: {
+            /** @description Present on a successful replay */
+            "Idempotent-Replayed"?: "true";
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["CreatorApplication"];
+          };
+        };
         /** @description Application submitted */
         201: {
           headers: {
@@ -1358,7 +1372,7 @@ export interface paths {
             "application/json": components["schemas"]["CreatorApplication"];
           };
         };
-        /** @description Invalid metadata or document URI */
+        /** @description Invalid metadata, document URI, or idempotency key */
         400: {
           headers: {
             [name: string]: unknown;
@@ -1367,6 +1381,13 @@ export interface paths {
         };
         /** @description Missing or invalid wallet authentication */
         401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
+        /** @description Idempotency key already used with different application metadata */
+        409: {
           headers: {
             [name: string]: unknown;
           };
