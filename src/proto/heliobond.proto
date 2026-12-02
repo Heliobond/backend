@@ -12,7 +12,10 @@ message ProjectRequest {
   int32 project_id = 1;
 }
 
-message StreamRequest {}
+message StreamRequest {
+  // Opt in to project records followed by a snapshot_complete message and live updates.
+  bool include_initial_snapshot = 1;
+}
 
 message ProjectResponse {
   int32 project_id = 1;
@@ -23,4 +26,6 @@ message ProjectResponse {
   double forest_density_pct = 6;
   double ndvi_score = 7;
   int64 timestamp = 8;
+  // When true, this message only marks the end of the requested snapshot.
+  optional bool snapshot_complete = 9;
 }

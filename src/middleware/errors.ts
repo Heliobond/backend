@@ -1,5 +1,7 @@
 import { Request, Response, NextFunction } from "express";
 import { logger } from "../lib/logger";
+import { frontendTelemetryRejectionsTotal } from "../lib/prometheus";
+import { TELEMETRY_PATHS } from "../lib/telemetry";
 
 /**
  * Standard error response shape returned by `errorHandler` and any route that
@@ -119,15 +121,16 @@ export function notFoundHandler(req: Request, res: Response): void {
  * Terminal error-handling middleware. Must be registered last and keep all four
  * args so Express recognises it as an error handler.
  */
-export function errorHandler(
-  err: unknown,
-  _req: Request,
-  res: Response,
-  _next: NextFunction,
-): void {
+export function errorHandler(err: unknown, req: Request, res: Response, _next: NextFunction): void {
   if (res.headersSent) return;
 
+  const isTelemetryRequest =
+    req.method === "POST" && TELEMETRY_PATHS.includes(req.path.replace(/\/$/, "").toLowerCase());
+
   if (err instanceof ApiError) {
+    if (isTelemetryRequest && (err.code === "invalid_input" || err.code === "input_too_long")) {
+      frontendTelemetryRejectionsTotal.inc({ reason: "schema" });
+    }
     res.status(err.status).json(errorBody(err.code, err.message));
     return;
   }
@@ -139,13 +142,27 @@ export function errorHandler(
 
   // Body parser raises a SyntaxError (with a `body` field) on malformed JSON.
   if (err instanceof SyntaxError && "body" in err) {
+    if (isTelemetryRequest) {
+      frontendTelemetryRejectionsTotal.inc({ reason: "malformed_json" });
+    }
     res.status(400).json(errorBody("bad_request", "Request body is not valid JSON"));
     return;
   }
 
   // Body parser raises PayloadTooLargeError when the request body exceeds the configured limit.
   if (err instanceof Error && "statusCode" in err && err.statusCode === 413) {
+    if (isTelemetryRequest) {
+      frontendTelemetryRejectionsTotal.inc({ reason: "size" });
+    }
     res.status(413).json(errorBody("payload_too_large", "Request body is too large"));
+    return;
+  }
+
+  if (isTelemetryRequest && err instanceof Error && "statusCode" in err && err.statusCode === 415) {
+    frontendTelemetryRejectionsTotal.inc({ reason: "unsupported_content" });
+    res
+      .status(415)
+      .json(errorBody("unsupported_media_type", "Telemetry content type is not supported"));
     return;
   }
 

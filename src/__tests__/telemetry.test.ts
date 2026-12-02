@@ -1,11 +1,13 @@
 import request from "supertest";
 import express, { Express } from "express";
-import { createTelemetryRouter } from "../routes/telemetry";
+import { createTelemetryRouter, telemetryJsonParser } from "../routes/telemetry";
 import { createRateLimiter } from "../middleware/rateLimit";
+import { errorHandler } from "../middleware/errors";
 import { csrfProtection, resetCsrfStore } from "../middleware/csrf";
 import { register } from "../lib/prometheus";
 import { config } from "../config";
 import {
+  TELEMETRY_PATHS,
   classifyTelemetryReport,
   isErrorReport,
   isWebVitalReport,
@@ -22,15 +24,16 @@ const XDR_BLOB = "A".repeat(160);
 
 function buildApp(limiter?: Parameters<typeof createTelemetryRouter>[0]): Express {
   const app = express();
-  // Mirrors src/index.ts: global JSON body parsing runs before the router.
+  app.post(TELEMETRY_PATHS, telemetryJsonParser);
   app.use(express.json({ limit: config.BODY_SIZE_LIMIT }));
   app.use(csrfProtection);
-  app.use("/v1/telemetry", createTelemetryRouter(limiter));
+  app.use(TELEMETRY_PATHS, createTelemetryRouter(limiter));
   app.get("/metrics", async (_req, res) => {
     res.set("Content-Type", register.contentType);
     res.end(await register.metrics());
   });
   app.post("/v1/other", (_req, res) => res.json({ ok: true }));
+  app.use(errorHandler);
   return app;
 }
 
@@ -91,6 +94,60 @@ describe("POST /v1/telemetry (#770)", () => {
 
       expect(res.status).toBe(413);
       expect(res.body.error.code).toBe("payload_too_large");
+    });
+
+    it("enforces the telemetry JSON size limit without a Content-Length on the legacy alias", async () => {
+      const post = request(app).post("/api/telemetry/").set("Content-Type", "application/json");
+      post.write(JSON.stringify({ kind: "runtime", message: "x".repeat(70 * 1024) }));
+      const res = await post.expect(413);
+      expect(res.body.error.code).toBe("payload_too_large");
+      expect(await metricsText(app)).toMatch(
+        /frontend_telemetry_rejections_total\{[^}]*reason="size"[^}]*\} 1/,
+      );
+    });
+
+    it("counts unsupported JSON charsets once", async () => {
+      const res = await request(app)
+        .post("/v1/telemetry")
+        .set("Content-Type", "application/json; charset=iso-8859-1")
+        .send('{"kind":"runtime","message":"boom"}')
+        .expect(415);
+      expect(res.body.error.code).toBe("unsupported_media_type");
+      expect(await metricsText(app)).toMatch(
+        /frontend_telemetry_rejections_total\{[^}]*reason="unsupported_content"[^}]*\} 1/,
+      );
+    });
+
+    it("counts telemetry rejections under fixed reasons", async () => {
+      await request(app).post("/v1/telemetry").send({ foo: "bar" }).expect(400);
+      await request(app)
+        .post("/v1/telemetry")
+        .set("Content-Type", "application/json")
+        .send("{not json")
+        .expect(400);
+      await request(app)
+        .post("/v1/telemetry")
+        .set("Content-Type", "text/plain")
+        .send("x".repeat(70 * 1024))
+        .expect(413);
+      await request(app)
+        .post("/v1/telemetry")
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .send("foo=bar")
+        .expect(415);
+
+      const text = await metricsText(app);
+      expect(text).toMatch(/frontend_telemetry_rejections_total\{[^}]*reason="schema"[^}]*\} 1/);
+      expect(text).toMatch(
+        /frontend_telemetry_rejections_total\{[^}]*reason="malformed_json"[^}]*\} 1/,
+      );
+      expect(text).toMatch(/frontend_telemetry_rejections_total\{[^}]*reason="size"[^}]*\} 1/);
+      expect(text).toMatch(
+        /frontend_telemetry_rejections_total\{[^}]*reason="unsupported_content"[^}]*\} 1/,
+      );
+      expect(text.match(/frontend_telemetry_rejections_total\{/g) ?? []).toHaveLength(4);
+      expect(text).not.toContain("foo=bar");
+      expect(text).not.toContain("not json");
     });
 
     it("is exempt from CSRF while other POSTs still require a token", async () => {

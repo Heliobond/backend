@@ -1,5 +1,8 @@
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
+import express from "express";
+import { once } from "events";
+import request from "supertest";
 import path from "path";
 import { startGrpcServer } from "../grpc/server";
 import * as registry from "../lib/registry";
@@ -7,9 +10,12 @@ import * as iot from "../routes/iot";
 import * as scoring from "../lib/scoring";
 import { clearApiKeys, generateApiKey } from "../lib/apiKeys";
 import { scoreEvents, SCORE_UPDATE_EVENT } from "../lib/events";
+import { apiKeyAuth } from "../middleware/apiKeyAuth";
+import { publicLimiter } from "../middleware/rateLimit";
 
 jest.mock("../lib/registry", () => ({
   getTotalProjects: jest.fn(),
+  projectExists: jest.fn(),
 }));
 jest.mock("../routes/iot");
 jest.mock("../lib/scoring");
@@ -81,6 +87,7 @@ describe("gRPC Service Integration", () => {
     consumerKey = key.key;
 
     (registry.getTotalProjects as jest.Mock).mockResolvedValue(2);
+    (registry.projectExists as jest.Mock).mockResolvedValue(true);
     (iot.getSolarData as jest.Mock).mockImplementation((id: number) => ({
       power_output_kw: 650,
       efficiency_pct: 85,
@@ -105,6 +112,73 @@ describe("gRPC Service Integration", () => {
       expect(response).toBeUndefined();
       done();
     });
+  });
+
+  it("returns UNAUTHENTICATED for invalid credentials", (done) => {
+    const meta = new grpc.Metadata();
+    meta.add("x-api-key", "invalid-key");
+    client.GetProjectScore({ project_id: 1 }, meta, (err: grpc.ServiceError | null) => {
+      expect(err).toBeDefined();
+      expect(err?.code).toBe(grpc.status.UNAUTHENTICATED);
+      done();
+    });
+  });
+
+  it("returns UNAUTHENTICATED on both streaming methods", async () => {
+    const meta = new grpc.Metadata();
+    meta.add("x-api-key", "invalid-key");
+    const [streamError, chatError] = await Promise.all([
+      once(client.StreamProjectScores({}, meta), "error"),
+      once(client.ChatProjectScores(meta), "error"),
+    ]);
+    expect(streamError[0].code).toBe(grpc.status.UNAUTHENTICATED);
+    expect(chatError[0].code).toBe(grpc.status.UNAUTHENTICATED);
+  });
+
+  it("returns quota exhaustion with retry guidance and shares quota with REST", async () => {
+    const clock = jest
+      .spyOn(Date, "now")
+      .mockReturnValue(Math.floor(Date.now() / 60_000) * 60_000 + 15_000);
+    try {
+      const limitedKey = generateApiKey("Shared quota consumer", 2);
+      const meta = new grpc.Metadata();
+      meta.add("x-api-key", limitedKey.key);
+
+      await new Promise<void>((resolve, reject) => {
+        client.GetProjectScore({ project_id: 1 }, meta, (err: grpc.ServiceError | null) => {
+          if (err) {
+            reject(err);
+            return;
+          }
+          resolve();
+        });
+      });
+
+      const restApp = express();
+      restApp.get("/test", publicLimiter, apiKeyAuth, (_req, res) => res.sendStatus(204));
+      await request(restApp).get("/test").set("X-API-Key", limitedKey.key).expect(204);
+
+      const err = await new Promise<grpc.ServiceError>((resolve) => {
+        client.GetProjectScore({ project_id: 1 }, meta, (error: grpc.ServiceError | null) =>
+          resolve(error!),
+        );
+      });
+      expect(err.code).toBe(grpc.status.RESOURCE_EXHAUSTED);
+      expect(Number(err.metadata.get("retry-after")[0])).toBeGreaterThan(0);
+      expect(Number(err.metadata.get("grpc-retry-pushback-ms")[0])).toBeGreaterThan(0);
+      const streamingFailures = await Promise.all([
+        once(client.StreamProjectScores({}, meta), "error"),
+        once(client.ChatProjectScores(meta), "error"),
+      ]);
+      for (const [failure] of streamingFailures) {
+        expect(failure.code).toBe(grpc.status.RESOURCE_EXHAUSTED);
+        expect(Number(failure.metadata.get("retry-after")[0])).toBeGreaterThan(0);
+        expect(Number(failure.metadata.get("grpc-retry-pushback-ms")[0])).toBeGreaterThan(0);
+      }
+      await request(restApp).get("/test").set("X-API-Key", limitedKey.key).expect(429);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("should allow unary calls with valid consumer key in metadata", (done) => {
@@ -166,6 +240,71 @@ describe("gRPC Service Integration", () => {
     const payload = await firstData;
     expect(payload.project_id).toBe(2);
     stream.cancel();
+  });
+
+  it("sends existing projects, a handoff marker, and buffered live updates in order", async () => {
+    const meta = new grpc.Metadata();
+    meta.add("authorization", "Bearer grpc-admin-key");
+
+    let finishLoading!: (total: number) => void;
+    const total = new Promise<number>((resolve) => {
+      finishLoading = resolve;
+    });
+    const loading = new Promise<void>((resolve) => {
+      (registry.getTotalProjects as jest.Mock).mockImplementationOnce(() => {
+        resolve();
+        return total;
+      });
+    });
+    (registry.projectExists as jest.Mock).mockImplementation(async (id: number) => id !== 2);
+
+    const stream = client.StreamProjectScores({ include_initial_snapshot: true }, meta);
+    const received: any[] = [];
+    const buffered = new Promise<void>((resolve, reject) => {
+      stream.once("error", reject);
+      stream.on("data", (data: any) => {
+        received.push(data);
+        if (received.length === 5) resolve();
+      });
+    });
+
+    await loading;
+    for (const score of [84, 85]) {
+      scoreEvents.emit(SCORE_UPDATE_EVENT, {
+        project_id: 3,
+        credit_quality: score,
+        green_impact: 82,
+        timestamp: score,
+      });
+    }
+    finishLoading(3);
+    await buffered;
+
+    expect(received.slice(0, 2).map((item) => item.project_id)).toEqual([1, 3]);
+    expect(received[2].snapshot_complete).toBe(true);
+    expect(
+      received.slice(3).map((item) => [item.project_id, item.credit_quality, item.timestamp]),
+    ).toEqual([
+      [3, 84, "84"],
+      [3, 85, "85"],
+    ]);
+
+    const live = once(stream, "data");
+    scoreEvents.emit(SCORE_UPDATE_EVENT, { project_id: 3, credit_quality: 86 });
+    expect((await live)[0]).toMatchObject({ project_id: 3, credit_quality: 86 });
+    stream.cancel();
+  });
+
+  it("rejects a snapshot above the registry scan limit", async () => {
+    const meta = new grpc.Metadata();
+    meta.add("x-api-key", consumerKey);
+    (registry.getTotalProjects as jest.Mock).mockResolvedValueOnce(1001);
+
+    const stream = client.StreamProjectScores({ include_initial_snapshot: true }, meta);
+    const [error] = await once(stream, "error");
+
+    expect(error.code).toBe(grpc.status.RESOURCE_EXHAUSTED);
+    expect(registry.projectExists).not.toHaveBeenCalled();
   });
 
   it("should not leak internal error details in unary responses", (done) => {

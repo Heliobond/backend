@@ -86,7 +86,8 @@ import { initBenchmarkSamples } from "./lib/benchmarking";
 import { createBenchmarkSampleInitializer } from "./lib/benchmarkStartup";
 import { createCronRunTracker, createShutdownSteps, runShutdownSequence } from "./lib/shutdown";
 import { getImpactCertificatePublicKey } from "./lib/impactCertificate";
-import telemetryRouter from "./routes/telemetry";
+import telemetryRouter, { telemetryJsonParser } from "./routes/telemetry";
+import { TELEMETRY_PATHS } from "./lib/telemetry";
 
 // Startup side effects (env validation, process handlers, APM, cron jobs,
 // HTTP/gRPC binding) live in `bootstrap()` at the bottom of this file and run
@@ -166,6 +167,7 @@ app.use(
 app.use(createRequestTimeout(REQUEST_TIMEOUT_MS));
 app.use("/v1/admin", createRequestTimeout(ADMIN_REQUEST_TIMEOUT_MS));
 app.use("/api/admin", createRequestTimeout(ADMIN_REQUEST_TIMEOUT_MS));
+app.post(TELEMETRY_PATHS, telemetryJsonParser);
 app.use(express.json({ limit: config.BODY_SIZE_LIMIT }));
 app.use(sanitizeInputs);
 app.use(csrfProtection);
