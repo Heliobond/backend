@@ -48,86 +48,20 @@ jobs:
 
       - name: Run bun audit
         # bun audit audits bun.lock directly, so it matches what 'bun install' actually installed.
-        # npm audit resolves from package-lock.json, which can silently diverge if updated via bun.
-        run: bun audit --json > bun-audit-report.json || true
+        # Capture exit code explicitly without swallowing scanner crashes.
+        id: bun-audit
+        run: |
+          set +e
+          bun audit --json > bun-audit-report.json
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
 
       - name: Parse audit results
         run: |
-          echo "## Dependency Audit Report" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Date:** $(date -u +'%Y-%m-%d')" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          if [ -s bun-audit-report.json ]; then
-            node -e '
-              const fs = require("fs");
-              const report = JSON.parse(fs.readFileSync("bun-audit-report.json", "utf8"));
-              // Support both npm audit format (metadata.vulnerabilities) and bun audit format ({pkg:[advisories]})
-              let counts = { critical:0, high:0, moderate:0, low:0, info:0 };
-              if (report.metadata?.vulnerabilities) {
-                counts = { ...counts, ...report.metadata.vulnerabilities };
-              } else {
-                for (const [pkg, advisories] of Object.entries(report)) {
-                  if (Array.isArray(advisories)) {
-                    for (const adv of advisories) {
-                      const sev = (adv.severity || "").toLowerCase();
-                      if (counts[sev] !== undefined) counts[sev]++;
-                    }
-                  }
-                }
-              }
-              console.log("| Severity | Count |");
-            ' | tee -a $GITHUB_STEP_SUMMARY
-            echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
-            node -e '
-              const fs = require("fs");
-              const report = JSON.parse(fs.readFileSync("bun-audit-report.json", "utf8"));
-              let counts = { critical:0, high:0, moderate:0, low:0, info:0 };
-              if (report.metadata?.vulnerabilities) {
-                counts = { ...counts, ...report.metadata.vulnerabilities };
-              } else {
-                for (const [pkg, advisories] of Object.entries(report)) {
-                  if (Array.isArray(advisories)) {
-                    for (const adv of advisories) {
-                      const sev = (adv.severity || "").toLowerCase();
-                      if (counts[sev] !== undefined) counts[sev]++;
-                    }
-                  }
-                }
-              }
-              ["critical","high","moderate","low","info"].forEach(sev => {
-                console.log(`| ${sev.charAt(0).toUpperCase()+sev.slice(1)} | ${counts[sev] || 0} |`);
-              });
-            ' >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            read -r CRITICAL HIGH <<<"$(node -e '
-              const fs=require("fs");
-              const report=JSON.parse(fs.readFileSync("bun-audit-report.json","utf8"));
-              let c=0, h=0;
-              if(report.metadata?.vulnerabilities) {
-                c=report.metadata.vulnerabilities.critical||0;
-                h=report.metadata.vulnerabilities.high||0;
-              }
-              else {
-                for(const advisories of Object.values(report)){
-                  if(Array.isArray(advisories)) for(const adv of advisories) {
-                    const severity=(adv.severity||"").toLowerCase();
-                    if(severity==="critical") c++;
-                    if(severity==="high") h++;
-                  }
-                }
-              }
-              console.log(`${c} ${h}`);
-            ')"
-            if [ "$HIGH" -gt 0 ]; then
-              echo "::warning::Found $HIGH high vulnerabilities in dependencies (via bun audit)"
-            fi
-            if [ "$CRITICAL" -gt 0 ]; then
-              echo "::error::Found $CRITICAL critical vulnerabilities in dependencies (via bun audit)"
-              exit 1
-            fi
-          else
-            echo "No dependencies scanned or no vulnerabilities found." >> $GITHUB_STEP_SUMMARY
-          fi
+          echo "## Dependency Audit Report" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Date:** $(date -u +'%Y-%m-%d')" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          node scripts/parse-bun-audit.mjs bun-audit-report.json "${{ steps.bun-audit.outputs.exit_code }}" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload audit report
         uses: actions/upload-artifact@v4
