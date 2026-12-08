@@ -136,10 +136,18 @@ export function updateMetadata(projectId: number, patch: MetadataInput): Project
   }
   // Custom fields merge field-by-field; patched keys win. setMetadata
   // re-validates the merged result, so a bad custom value still 400s.
-  const mergedCustom =
-    patch.custom !== undefined && typeof patch.custom === "object" && patch.custom !== null
-      ? { ...existing.custom, ...(patch.custom as Record<string, unknown>) }
-      : existing.custom;
+  let mergedCustom: unknown;
+  if (patch.custom === undefined) {
+    mergedCustom = existing.custom;
+  } else if (
+    typeof patch.custom !== "object" ||
+    patch.custom === null ||
+    Array.isArray(patch.custom)
+  ) {
+    throw new MetadataValidationError("custom must be an object of scalar values");
+  } else {
+    mergedCustom = { ...existing.custom, ...(patch.custom as Record<string, unknown>) };
+  }
 
   const merged: MetadataInput = {
     name: patch.name ?? existing.name,
