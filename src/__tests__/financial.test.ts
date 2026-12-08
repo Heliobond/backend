@@ -411,4 +411,52 @@ describe("financial API routes", () => {
     const res = await request(app).get(`/api/financial/roi-comparison?ids=${ids}`).expect(400);
     expect(res.body.error.code).toBe("bad_request");
   });
+
+  it("returns null IRR instead of 0 when IRR cannot converge (#855)", () => {
+    const allNegative = createDefaultFinancialInput(500, 80, {
+      installation_cost: 500_000,
+      tax_incentives: 0,
+      annual_energy_output_kwh: 0,
+      annual_maintenance_cost: 10_000,
+      salvage_value: 0,
+    });
+    const result = calculateNPV(allNegative);
+    expect(result.irr).toBeNull();
+  });
+
+  it("returns null benefit_cost_ratio instead of Infinity when total cost is zero (#855)", () => {
+    const zeroCost = createDefaultFinancialInput(500, 80, {
+      installation_cost: 0,
+      annual_maintenance_cost: 0,
+      tax_incentives: 0,
+      salvage_value: 0,
+    });
+    const result = calculateCostBenefit(zeroCost);
+    expect(result.total_cost).toBe(0);
+    expect(result.benefit_cost_ratio).toBeNull();
+  });
+
+  it("reports reaches_payback=true and 0 years when already paid back at year 0 (#855)", () => {
+    const instantPayback = createDefaultFinancialInput(500, 80, {
+      installation_cost: 100_000,
+      tax_incentives: 150_000,
+    });
+    const result = calculatePaybackPeriod(instantPayback);
+    expect(result.reaches_payback).toBe(true);
+    expect(result.payback_years).toBe(0);
+    expect(result.simple_payback_years).toBe(0);
+    expect(result.discounted_payback_years).toBe(0);
+  });
+
+  it("rejects discount_rate <= -1 with 400 and RangeError (#855)", async () => {
+    expect(() =>
+      calculateNPV(createDefaultFinancialInput(500, 80, { discount_rate: -1 })),
+    ).toThrow(RangeError);
+    expect(() =>
+      calculateNPV(createDefaultFinancialInput(500, 80, { discount_rate: -1.5 })),
+    ).toThrow(RangeError);
+
+    const res = await request(app).get("/api/financial/npv/1?discount_rate=-1").expect(400);
+    expect(res.body.error.code).toBe("bad_request");
+  });
 });
