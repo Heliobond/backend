@@ -81,7 +81,7 @@ describe("SAST Scanning Configuration (Issue #285)", () => {
       const content = fs.readFileSync(auditWorkflowPath, "utf-8");
 
       expect(content).toMatch(/bun audit/);
-      expect(content).toContain("Found $CRITICAL critical vulnerabilities");
+      expect(content).toContain("parse-bun-audit.mjs");
     });
   });
 
