@@ -1,7 +1,13 @@
 import request from "supertest";
 import express from "express";
 import cookieParser from "cookie-parser";
-import { csrfProtection, resetCsrfStore } from "../middleware/csrf";
+import {
+  csrfProtection,
+  resetCsrfStore,
+  getCsrfStoreSize,
+  MAX_CSRF_TOKENS,
+  generateCsrfToken,
+} from "../middleware/csrf";
 
 describe("CSRF protection middleware", () => {
   let app: express.Express;
@@ -54,7 +60,11 @@ describe("CSRF protection middleware", () => {
     const cookie = cookies.find((c: string) => c.startsWith("XSRF-TOKEN="));
     const token = cookie?.split("=")[1]?.split(";")[0];
 
-    const postRes = await agent.post("/test").set("X-CSRF-Token", token!).send({});
+    const postRes = await agent
+      .post("/test")
+      .set("Origin", "http://localhost:3000")
+      .set("X-CSRF-Token", token!)
+      .send({});
     expect(postRes.status).toBe(200);
   });
 
@@ -85,7 +95,71 @@ describe("CSRF protection middleware", () => {
     const cookie = cookies.find((c: string) => c.startsWith("XSRF-TOKEN="));
     const token = cookie?.split("=")[1]?.split(";")[0];
 
-    const postRes = await agent.post("/test").send({ _csrf: token });
+    const postRes = await agent
+      .post("/test")
+      .set("Origin", "http://localhost:3000")
+      .send({ _csrf: token });
     expect(postRes.status).toBe(200);
+  });
+
+  it("rejects unsafe POST with missing Origin and Referer headers with 403 (#854)", async () => {
+    const agent = request.agent(app);
+    const getRes = await agent.get("/test");
+    const cookies = Array.isArray(getRes.headers["set-cookie"])
+      ? getRes.headers["set-cookie"]
+      : [getRes.headers["set-cookie"]];
+    const cookie = cookies.find((c: string) => c.startsWith("XSRF-TOKEN="));
+    const token = cookie?.split("=")[1]?.split(";")[0];
+
+    const postRes = await agent.post("/test").set("X-CSRF-Token", token!).send({});
+    expect(postRes.status).toBe(403);
+    expect(postRes.body.error.code).toBe("csrf_origin_missing");
+  });
+
+  it("rejects scheme-mismatched Origin with 403 (#854)", async () => {
+    const agent = request.agent(app);
+    const getRes = await agent.get("/test");
+    const cookies = Array.isArray(getRes.headers["set-cookie"])
+      ? getRes.headers["set-cookie"]
+      : [getRes.headers["set-cookie"]];
+    const cookie = cookies.find((c: string) => c.startsWith("XSRF-TOKEN="));
+    const token = cookie?.split("=")[1]?.split(";")[0];
+
+    const postRes = await agent
+      .post("/test")
+      .set("Origin", "https://localhost:3000")
+      .set("X-CSRF-Token", token!)
+      .send({});
+    expect(postRes.status).toBe(403);
+    expect(postRes.body.error.code).toBe("csrf_origin_invalid");
+  });
+
+  it("rejects malformed garbage Origin with 403 instead of 500 (#854)", async () => {
+    const agent = request.agent(app);
+    const getRes = await agent.get("/test");
+    const cookies = Array.isArray(getRes.headers["set-cookie"])
+      ? getRes.headers["set-cookie"]
+      : [getRes.headers["set-cookie"]];
+    const cookie = cookies.find((c: string) => c.startsWith("XSRF-TOKEN="));
+    const token = cookie?.split("=")[1]?.split(";")[0];
+
+    const postRes = await agent
+      .post("/test")
+      .set("Origin", "not-a-valid-origin://bad")
+      .set("X-CSRF-Token", token!)
+      .send({});
+    expect(postRes.status).toBe(403);
+    expect(postRes.body.error.code).toBe("csrf_origin_invalid");
+  });
+
+  it("keeps tokenStore bounded at MAX_CSRF_TOKENS (#854)", () => {
+    const mockRes = { cookie: jest.fn() } as unknown as express.Response;
+    for (let i = 0; i < MAX_CSRF_TOKENS + 25; i++) {
+      const mockReq = {
+        cookies: { "CSRF-SESSION": `sess-${i}` },
+      } as unknown as express.Request;
+      generateCsrfToken(mockReq, mockRes);
+    }
+    expect(getCsrfStoreSize()).toBeLessThanOrEqual(MAX_CSRF_TOKENS);
   });
 });

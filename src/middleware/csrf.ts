@@ -6,6 +6,7 @@ import { errorBody } from "./errors";
 const CSRF_TOKEN_LENGTH = 32;
 const CSRF_TOKEN_EXPIRY_MS = 60 * 60 * 1000;
 const SESSION_COOKIE_NAME = "CSRF-SESSION";
+export const MAX_CSRF_TOKENS = 10_000;
 
 // Machine-to-machine POSTs that carry no cookies or session, so there is
 // nothing for CSRF to protect. Browser telemetry beacons use
@@ -84,6 +85,14 @@ export function generateCsrfToken(req: Request, res: Response): string {
   }
 
   const token = generateToken();
+  if (tokenStore.size >= MAX_CSRF_TOKENS) {
+    cleanExpiredTokens();
+    while (tokenStore.size >= MAX_CSRF_TOKENS) {
+      const oldestKey = tokenStore.keys().next().value;
+      if (oldestKey === undefined) break;
+      tokenStore.delete(oldestKey);
+    }
+  }
   tokenStore.set(sessionId, { token, createdAt: Date.now() });
   return token;
 }
@@ -155,14 +164,28 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
     .map((s) => s.trim())
     .filter(Boolean);
 
-  if (origin && allowedOrigins.length > 0) {
-    const originUrl = new URL(origin);
+  if (allowedOrigins.length > 0) {
+    if (!origin) {
+      res
+        .status(403)
+        .json(errorBody("csrf_origin_missing", "Origin or Referer header is required"));
+      return;
+    }
+
+    let originUrl: URL;
+    try {
+      originUrl = new URL(origin);
+    } catch {
+      res.status(403).json(errorBody("csrf_origin_invalid", "Request origin is malformed"));
+      return;
+    }
+
     const isAllowed = allowedOrigins.some((allowed) => {
       try {
         const allowedUrl = new URL(allowed);
-        return originUrl.hostname === allowedUrl.hostname;
+        return originUrl.origin === allowedUrl.origin;
       } catch {
-        return origin === allowed;
+        return originUrl.origin === allowed;
       }
     });
     if (!isAllowed) {
@@ -176,4 +199,8 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
 
 export function resetCsrfStore(): void {
   tokenStore.clear();
+}
+
+export function getCsrfStoreSize(): number {
+  return tokenStore.size;
 }
