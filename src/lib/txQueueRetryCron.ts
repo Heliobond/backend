@@ -1,6 +1,7 @@
 import { getSolarData } from "./iot";
 import { fetchSatelliteWithFallback } from "./satellite-sources";
 import { computeScores } from "./scoring";
+import { validateScoreInputs } from "./scoreService";
 import { updateImpactScore, DuplicateSubmissionError } from "./registry";
 import { generateIdempotencyKey, checkIdempotency, removeIdempotencyKey } from "./idempotency";
 import {
@@ -42,6 +43,7 @@ export async function runTxQueueRetry(): Promise<void> {
   const maxRetries = parseInt(process.env.TX_QUEUE_MAX_RETRIES ?? "10", 10);
   const succeeded: number[] = [];
   const duplicates: number[] = [];
+  const skipped: { projectId: number; reason: string }[] = [];
   const exhausted: { projectId: number; reason: string }[] = [];
 
   // Snapshot the queue once and make a single pass over it. Each item gets
@@ -57,6 +59,17 @@ export async function runTxQueueRetry(): Promise<void> {
     try {
       const solar = getSolarData(item.projectId);
       const satellite = await fetchSatelliteWithFallback(item.projectId);
+
+      // Enforce the same freshness, fallback/cache, and anomaly gates as the
+      // primary scoreUpdateCron pipeline (#980).
+      const gate = validateScoreInputs(item.projectId, solar, satellite);
+      if (!gate.ok) {
+        const reason = gate.reason ?? "validation gate rejected inputs";
+        logger.warn(`[cron] tx-queue: project ${item.projectId} skipped — ${reason}`);
+        skipped.push({ projectId: item.projectId, reason });
+        continue;
+      }
+
       const fresh = computeScores({ solar, satellite });
 
       // Generate an idempotency key for this retry so a queued transaction
@@ -114,7 +127,7 @@ export async function runTxQueueRetry(): Promise<void> {
   }
 
   logger.info(
-    `[cron] tx-queue: run complete — succeeded=${succeeded.length} duplicates=${duplicates.length} exhausted=${exhausted.length}`,
+    `[cron] tx-queue: run complete — succeeded=${succeeded.length} duplicates=${duplicates.length} skipped=${skipped.length} exhausted=${exhausted.length}`,
   );
   if (exhausted.length > 0) {
     logger.error(`[cron] tx-queue: exhausted items: ${JSON.stringify(exhausted)}`);

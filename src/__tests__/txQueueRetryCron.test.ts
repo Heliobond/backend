@@ -379,4 +379,74 @@ describe("runTxQueueRetry", () => {
     expect(mockUpdateImpactScore).toHaveBeenCalled();
     expect(getQueueSize()).toBe(0);
   });
+
+  describe("freshness, fallback, and anomaly gates (#980)", () => {
+    it("skips submission when satellite returns conservative-fallback", async () => {
+      enqueue(9801, 80, 70, "RPC unavailable");
+      mockIsRpcAvailable.mockReturnValue(true);
+      mockGetSolarData.mockReturnValue({
+        power_output_kw: 750,
+        efficiency_pct: 75,
+        max_power_kw: 1000,
+        timestamp: Date.now(),
+      });
+      mockFetchSatelliteWithFallback.mockResolvedValue({
+        forest_density_pct: 50,
+        ndvi_score: 0.5,
+        timestamp: Date.now(),
+        dataSource: "conservative-fallback",
+      } as unknown as Awaited<ReturnType<typeof fetchSatelliteWithFallback>>);
+
+      await runTxQueueRetry();
+
+      expect(mockComputeScores).not.toHaveBeenCalled();
+      expect(mockUpdateImpactScore).not.toHaveBeenCalled();
+      expect(getQueueSize()).toBe(1);
+    });
+
+    it("skips submission when satellite data is served from cache", async () => {
+      enqueue(9802, 80, 70, "RPC unavailable");
+      mockIsRpcAvailable.mockReturnValue(true);
+      mockGetSolarData.mockReturnValue({
+        power_output_kw: 750,
+        efficiency_pct: 75,
+        max_power_kw: 1000,
+        timestamp: Date.now(),
+      });
+      mockFetchSatelliteWithFallback.mockResolvedValue({
+        forest_density_pct: 60,
+        ndvi_score: 0.6,
+        timestamp: Date.now(),
+        dataSource: "cache",
+      } as unknown as Awaited<ReturnType<typeof fetchSatelliteWithFallback>>);
+
+      await runTxQueueRetry();
+
+      expect(mockComputeScores).not.toHaveBeenCalled();
+      expect(mockUpdateImpactScore).not.toHaveBeenCalled();
+      expect(getQueueSize()).toBe(1);
+    });
+
+    it("skips submission when solar reading is stale", async () => {
+      enqueue(9803, 80, 70, "RPC unavailable");
+      mockIsRpcAvailable.mockReturnValue(true);
+      mockGetSolarData.mockReturnValue({
+        power_output_kw: 750,
+        efficiency_pct: 75,
+        max_power_kw: 1000,
+        timestamp: Date.now() - 24 * 3_600_000,
+      });
+      mockFetchSatelliteWithFallback.mockResolvedValue({
+        forest_density_pct: 60,
+        ndvi_score: 0.6,
+        timestamp: Date.now(),
+      } as unknown as Awaited<ReturnType<typeof fetchSatelliteWithFallback>>);
+
+      await runTxQueueRetry();
+
+      expect(mockComputeScores).not.toHaveBeenCalled();
+      expect(mockUpdateImpactScore).not.toHaveBeenCalled();
+      expect(getQueueSize()).toBe(1);
+    });
+  });
 });
