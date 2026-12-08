@@ -59,7 +59,7 @@ function main(): void {
  */
 
 import type { paths } from "./types.js";
-import createClient, { type Middleware, type Client } from "openapi-fetch";
+import createClient, { type Middleware, type Client, type ClientOptions } from "openapi-fetch";
 
 /**
  * Configuration options for the API client
@@ -71,6 +71,8 @@ export interface ApiClientConfig {
   middleware?: Middleware[];
   /** Default headers to include with every request */
   headers?: Record<string, string>;
+  /** Optional custom fetch transport (e.g., timeout wrapper or mock for tests) */
+  fetch?: ClientOptions["fetch"];
 }
 
 /**
@@ -82,6 +84,7 @@ export function createApiClient(config: ApiClientConfig): Client<paths> {
   const client = createClient<paths>({
     baseUrl: config.baseUrl,
     headers: config.headers,
+    ...(config.fetch ? { fetch: config.fetch } : {}),
   });
 
   if (config.middleware) {
