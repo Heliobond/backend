@@ -2,7 +2,15 @@ import request from "supertest";
 import express, { Express } from "express";
 import benchmarkingRouter from "../routes/benchmarking";
 import { errorHandler } from "../middleware/errors";
-import { initBenchmarkSamples } from "../lib/benchmarking";
+import {
+  initBenchmarkSamples,
+  recordSample,
+  calculatePercentile,
+  getPercentileRanking,
+  clearBenchmarkSamples,
+  trendVsBenchmark,
+} from "../lib/benchmarking";
+import { recordScoreHistory, clearHistoryStore } from "../lib/history";
 
 function buildApp(): Express {
   const app = express();
@@ -148,5 +156,58 @@ describe("benchmarking routes", () => {
 
   it("GET /api/benchmarking/:id — 400 for invalid id", async () => {
     await request(app).get("/api/benchmarking/abc").expect(400);
+  });
+});
+
+describe("benchmarking percentile and trend math (#856)", () => {
+  beforeEach(() => {
+    clearBenchmarkSamples("test_metric");
+    clearHistoryStore();
+  });
+
+  it("matches midpoint percentile rank formula on known fixtures", () => {
+    for (const v of [10, 20, 30, 40]) {
+      recordSample("test_metric", v);
+    }
+    // below=1, equal=1, n=4 => (1 + 0.5)/4 * 100 = 37.5 => 38
+    expect(calculatePercentile(20, "test_metric")).toBe(38);
+    // below=3, equal=1, n=4 => (3 + 0.5)/4 * 100 = 87.5 => 88
+    expect(calculatePercentile(40, "test_metric")).toBe(88);
+    // Small 2-sample set does not inflate to 0/100
+    clearBenchmarkSamples("test_metric");
+    recordSample("test_metric", 10);
+    recordSample("test_metric", 20);
+    expect(calculatePercentile(10, "test_metric")).toBe(25);
+    expect(calculatePercentile(20, "test_metric")).toBe(75);
+  });
+
+  it("returns 50th percentile for an all-equal population", () => {
+    for (let i = 0; i < 5; i++) {
+      recordSample("test_metric", 70);
+    }
+    expect(calculatePercentile(70, "test_metric")).toBe(50);
+  });
+
+  it("does not self-pollute the sample population on repeated evaluations", () => {
+    initBenchmarkSamples(10);
+    const first = getPercentileRanking(1, "credit_quality");
+    const second = getPercentileRanking(1, "credit_quality");
+    const third = getPercentileRanking(1, "credit_quality");
+    expect(first.total_projects_sampled).toBe(10);
+    expect(second.total_projects_sampled).toBe(10);
+    expect(third.total_projects_sampled).toBe(10);
+    expect(second.percentile).toBe(first.percentile);
+    expect(third.percentile).toBe(first.percentile);
+  });
+
+  it("computes combined_score history in trendVsBenchmark", () => {
+    const now = Date.now();
+    recordScoreHistory(1, 60, 50, now - 3600_000);
+    recordScoreHistory(1, 70, 60, now);
+    const trend = trendVsBenchmark(1, "combined_score", "combined_score");
+    expect(trend.history).toHaveLength(2);
+    expect(trend.history[0].value).toBe(110);
+    expect(trend.history[1].value).toBe(130);
+    expect(trend.trend_direction).toBe("improving");
   });
 });

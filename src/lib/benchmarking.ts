@@ -195,12 +195,35 @@ function getSampledValues(metric: string): number[] {
   return percentileStore.get(metric) ?? [];
 }
 
+/**
+ * Compute percentile rank using the standard midpoint formula:
+ *   `percentile = round(((below + 0.5 * equal) / n) * 100)`
+ * where `below` is the count of samples strictly less than `value`, `equal` is
+ * the count of samples equal to `value`, and `n` is the sample size.
+ *
+ * Pure read: does NOT mutate the sample store (avoids self-polluting the
+ * population on repeated evaluations). Returns 50 when no samples exist.
+ */
 export function calculatePercentile(value: number, metric: string): number {
-  recordSample(metric, value);
   const samples = getSampledValues(metric);
-  const sorted = [...samples].sort((a, b) => a - b);
-  const rank = sorted.filter((sample) => sample < value).length;
-  return Math.round((rank / Math.max(sorted.length - 1, 1)) * 100);
+  if (samples.length === 0) {
+    return 50;
+  }
+  let below = 0;
+  let equal = 0;
+  for (const sample of samples) {
+    if (sample < value) below += 1;
+    else if (sample === value) equal += 1;
+  }
+  return Math.round(((below + 0.5 * equal) / samples.length) * 100);
+}
+
+export function clearBenchmarkSamples(metric?: string): void {
+  if (metric !== undefined) {
+    percentileStore.delete(metric);
+  } else {
+    percentileStore.clear();
+  }
 }
 
 export function getPercentileRanking(projectId: number, metric: string): PercentileRanking {
@@ -266,6 +289,15 @@ export function checkBenchmarkAlerts(projectId: number): BenchmarkAlert[] {
 
 // ── Trend vs benchmark ───────────────────────────────────────────────────────
 
+function scoreEntryMetricValue(entry: ScoreEntry, metric: string): number | undefined {
+  if (metric === "combined_score") {
+    return entry.credit_quality + entry.green_impact;
+  }
+  if (metric === "credit_quality") return entry.credit_quality;
+  if (metric === "green_impact") return entry.green_impact;
+  return undefined;
+}
+
 export function trendVsBenchmark(
   projectId: number,
   metric: string,
@@ -281,8 +313,8 @@ export function trendVsBenchmark(
 
   const rawHistory = getHistory(projectId);
   const history = rawHistory
-    .map((e: ScoreEntry) => ({ timestamp: e.timestamp, value: e[metric as keyof ScoreEntry] as number }))
-    .filter((h) => h.value !== undefined)
+    .map((e: ScoreEntry) => ({ timestamp: e.timestamp, value: scoreEntryMetricValue(e, metric) }))
+    .filter((h): h is { timestamp: number; value: number } => h.value !== undefined)
     .sort((a, b) => a.timestamp - b.timestamp);
 
   let trendDirection: "improving" | "declining" | "stable" = "stable";
