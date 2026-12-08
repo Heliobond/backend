@@ -46,15 +46,65 @@ export interface ImpactCertificate {
 
 const GRID_EMISSION_FACTOR_KG_PER_KWH = 0.442;
 const PRIVATE_KEY_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+const PKCS8_ED25519_DER_LENGTH = PRIVATE_KEY_PREFIX.length + 32; // 48 bytes
 const PUBLIC_KEY_URL = "/.well-known/heliobond-impact-key";
+const RESTRICTED_ENVIRONMENTS = new Set(["production", "staging"]);
+
+/**
+ * Returns the exact number of calendar days in a reporting period (`YYYY-Q[1-4]` or `YYYY`).
+ */
+export function daysInReportingPeriod(period: string): number {
+  const quarterMatch = /^(\d{4})-Q([1-4])$/.exec(period);
+  if (quarterMatch) {
+    const year = Number(quarterMatch[1]);
+    const quarter = Number(quarterMatch[2]);
+    const startMonth = (quarter - 1) * 3;
+    const startMs = Date.UTC(year, startMonth, 1);
+    const endMs = Date.UTC(year, startMonth + 3, 1);
+    return Math.round((endMs - startMs) / 86_400_000);
+  }
+  const yearMatch = /^(\d{4})$/.exec(period);
+  if (yearMatch) {
+    const year = Number(yearMatch[1]);
+    const startMs = Date.UTC(year, 0, 1);
+    const endMs = Date.UTC(year + 1, 0, 1);
+    return Math.round((endMs - startMs) / 86_400_000);
+  }
+  throw new Error(`Unsupported reporting period "${period}"; expected YYYY-Q[1-4] or YYYY`);
+}
 
 function privateKey() {
   const configured = process.env.IMPACT_CERTIFICATE_PRIVATE_KEY?.trim();
-  const seed = configured
-    ? Buffer.from(configured, "base64")
-    : createHash("sha256").update("heliobond-impact-certificate-development-key").digest();
-  const der = configured ? seed : Buffer.concat([PRIVATE_KEY_PREFIX, seed]);
-  return createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+  const nodeEnv = (process.env.NODE_ENV ?? "development").toLowerCase();
+
+  if (!configured) {
+    if (RESTRICTED_ENVIRONMENTS.has(nodeEnv)) {
+      throw new Error(
+        `IMPACT_CERTIFICATE_PRIVATE_KEY must be configured in ${nodeEnv}; refusing to use development fallback signing key`,
+      );
+    }
+    const devSeed = createHash("sha256")
+      .update("heliobond-impact-certificate-development-key")
+      .digest();
+    const der = Buffer.concat([PRIVATE_KEY_PREFIX, devSeed]);
+    return createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+  }
+
+  const decoded = Buffer.from(configured, "base64");
+  if (
+    decoded.length !== PKCS8_ED25519_DER_LENGTH ||
+    !decoded.subarray(0, PRIVATE_KEY_PREFIX.length).equals(PRIVATE_KEY_PREFIX)
+  ) {
+    throw new Error(
+      "IMPACT_CERTIFICATE_PRIVATE_KEY must be a base64-encoded Ed25519 PKCS8 DER private key (48 bytes)",
+    );
+  }
+  return createPrivateKey({ key: decoded, format: "der", type: "pkcs8" });
+}
+
+/** Validate the signing key configuration eagerly at startup. */
+export function validateImpactCertificateKeyConfig(): void {
+  privateKey();
 }
 
 export function getImpactCertificatePublicKey(): string {
@@ -75,10 +125,11 @@ export function buildImpactCertificate(
   period: string,
   projects: ImpactProjectInput[],
 ): ImpactCertificate {
+  const periodDays = daysInReportingPeriod(period);
   const totalFunding = projects.reduce((sum, project) => sum + Math.max(project.funding, 0), 0);
   const rows = projects.map((project) => {
     const share = totalFunding > 0 ? Math.max(project.funding, 0) / totalFunding : 0;
-    const outputKwh = Math.max(project.power_output_kw, 0) * 24 * 365;
+    const outputKwh = Math.max(project.power_output_kw, 0) * 24 * periodDays;
     return {
       project_id: project.id,
       certified: project.certified,
@@ -98,8 +149,13 @@ export function buildImpactCertificate(
     };
   });
 
+  const contentHash = createHash("sha256")
+    .update(JSON.stringify({ investorAddress, period, rows }))
+    .digest("hex")
+    .slice(0, 24);
+
   const unsigned = {
-    certificate_id: `impact-${createHash("sha256").update(`${investorAddress}:${period}`).digest("hex").slice(0, 24)}`,
+    certificate_id: `impact-${contentHash}`,
     schema_version: "1.0" as const,
     investor_address: investorAddress,
     period,
@@ -109,7 +165,7 @@ export function buildImpactCertificate(
       avoided_emissions_unit: "tCO2e" as const,
       grid_emission_factor_kg_per_kwh: GRID_EMISSION_FACTOR_KG_PER_KWH,
       attribution: "time-weighted pool share" as const,
-      note: "Measured annualized output is attributed by each project's investment share for the requested reporting period; only certified projects are treated as verified impact.",
+      note: `Measured output over the ${periodDays}-day reporting period is attributed by each project's investment share; only certified projects are treated as verified impact.`,
     },
     projects: rows,
     carbon_credit_balance: {
