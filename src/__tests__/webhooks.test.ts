@@ -10,6 +10,7 @@ import {
   cleanupStaleWebhooks,
   WEBHOOK_MAX_CONSECUTIVE_FAILURES,
   WEBHOOK_MAX_STORE_SIZE,
+  deliverAllWebhooks,
 } from "../lib/webhooks";
 import { config } from "../config";
 
@@ -224,5 +225,75 @@ describe("cleanupStaleWebhooks", () => {
     } else {
       expect(getWebhook(first)).toBeUndefined();
     }
+  });
+});
+
+describe("webhook delivery hardening (#864)", () => {
+  const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    for (const wh of listWebhooks()) {
+      removeWebhook(wh.id);
+    }
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    for (const wh of listWebhooks()) {
+      removeWebhook(wh.id);
+    }
+    jest.restoreAllMocks();
+  });
+
+  it("does not retry permanent HTTP 404 responses (single attempt)", async () => {
+    registerWebhook("https://93.184.216.34/hook-404", "my-super-secret-key", 3, 1);
+    const fetchMock = jest.fn().mockResolvedValue({ ok: false, status: 404 });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    await deliverAllWebhooks({ event: "score_updated" });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts hung webhook endpoints within the configured timeout", async () => {
+    registerWebhook("https://93.184.216.34/hook-hang", "my-super-secret-key", 0, 1);
+    const fetchMock = jest.fn((_url: string, init?: RequestInit) => {
+      return new Promise((_resolve, reject) => {
+        const signal = init?.signal;
+        if (signal) {
+          signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")));
+        }
+      });
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const start = Date.now();
+    await deliverAllWebhooks({ event: "score_updated" }, { timeoutMs: 50 });
+    const elapsed = Date.now() - start;
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(elapsed).toBeLessThan(1000);
+  });
+
+  it("caps concurrent outbound webhook deliveries to the configured limit", async () => {
+    for (let i = 0; i < 8; i++) {
+      registerWebhook(`https://93.184.216.34/hook-${i}`, "my-super-secret-key", 0, 1);
+    }
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const fetchMock = jest.fn(async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 20));
+      inFlight--;
+      return { ok: true, status: 200 };
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    await deliverAllWebhooks({ event: "score_updated" }, { concurrency: 3 });
+
+    expect(fetchMock).toHaveBeenCalledTimes(8);
+    expect(maxInFlight).toBeLessThanOrEqual(3);
   });
 });

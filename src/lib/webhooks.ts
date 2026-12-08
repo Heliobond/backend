@@ -32,6 +32,26 @@ export const WEBHOOK_MAX_CONSECUTIVE_FAILURES = 10;
 /** Hard cap on registered webhooks. The oldest registration is evicted first. */
 export const WEBHOOK_MAX_STORE_SIZE = 1000;
 
+/** Timeout (ms) applied to each outbound webhook HTTP request (#864). */
+export const WEBHOOK_DELIVERY_TIMEOUT_MS = 10_000;
+
+/** Maximum number of concurrent outbound webhook deliveries per trigger (#864). */
+export const WEBHOOK_MAX_CONCURRENCY = 5;
+
+/**
+ * Structured webhook delivery error carrying the HTTP status code so
+ * `isTransientError` does not retry permanent 4xx client rejections (#864).
+ */
+export class WebhookDeliveryError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`Webhook delivery failed: HTTP ${status}`);
+    this.name = "WebhookDeliveryError";
+    this.status = status;
+  }
+}
+
 /**
  * Remove stale webhooks. Age is measured from the last successful delivery,
  * falling back to the registration time for webhooks that never delivered,
@@ -133,7 +153,12 @@ function sign(payload: string, secret: string): string {
   return "sha256=" + createHmac("sha256", secret).update(payload).digest("hex");
 }
 
-async function deliverOnce(url: string, body: string, signature: string): Promise<void> {
+async function deliverOnce(
+  url: string,
+  body: string,
+  signature: string,
+  timeoutMs = WEBHOOK_DELIVERY_TIMEOUT_MS,
+): Promise<void> {
   // Re-validate immediately before sending to avoid DNS rebinding attacks after registration.
   await validateWebhookUrl(url);
   const response = await fetch(url, {
@@ -143,9 +168,10 @@ async function deliverOnce(url: string, body: string, signature: string): Promis
       "X-Heliobond-Signature": signature,
     },
     body,
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) {
-    throw new Error(`Webhook delivery failed: HTTP ${response.status}`);
+    throw new WebhookDeliveryError(response.status);
   }
 }
 
@@ -163,11 +189,20 @@ function enrichWebhookPayload(payload: unknown): unknown {
   return payload;
 }
 
-async function deliverConfig(wh: WebhookConfig, payload: unknown): Promise<void> {
+export interface WebhookDeliveryOptions {
+  timeoutMs?: number;
+  concurrency?: number;
+}
+
+async function deliverConfig(
+  wh: WebhookConfig,
+  payload: unknown,
+  timeoutMs = WEBHOOK_DELIVERY_TIMEOUT_MS,
+): Promise<void> {
   const body = JSON.stringify(enrichWebhookPayload(payload));
   const signature = sign(body, wh.secret);
   try {
-    await withRetry(() => deliverOnce(wh.url, body, signature), {
+    await withRetry(() => deliverOnce(wh.url, body, signature, timeoutMs), {
       maxAttempts: wh.max_retries + 1,
       baseDelayMs: wh.retry_delay_ms,
     });
@@ -184,8 +219,31 @@ async function deliverConfig(wh: WebhookConfig, payload: unknown): Promise<void>
   }
 }
 
+/**
+ * Deliver a webhook payload to all registered webhooks using a bounded
+ * concurrency worker pool (#864).
+ */
+export async function deliverAllWebhooks(
+  payload: unknown,
+  options: WebhookDeliveryOptions = {},
+): Promise<void> {
+  const targets = Array.from(webhooks.values());
+  if (targets.length === 0) return;
+
+  const concurrency = Math.max(1, options.concurrency ?? WEBHOOK_MAX_CONCURRENCY);
+  const timeoutMs = options.timeoutMs ?? WEBHOOK_DELIVERY_TIMEOUT_MS;
+  let index = 0;
+
+  const workers = Array.from({ length: Math.min(concurrency, targets.length) }, async () => {
+    while (index < targets.length) {
+      const current = targets[index++];
+      await deliverConfig(current, payload, timeoutMs);
+    }
+  });
+
+  await Promise.all(workers);
+}
+
 export function triggerWebhooks(payload: unknown): void {
-  for (const wh of webhooks.values()) {
-    deliverConfig(wh, payload).catch(() => {});
-  }
+  deliverAllWebhooks(payload).catch(() => {});
 }
