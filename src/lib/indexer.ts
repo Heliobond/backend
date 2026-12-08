@@ -359,6 +359,12 @@ export interface PersistedVaultEvent {
   ts: number;
 }
 
+export interface IndexerWatermark {
+  indexed_through_ledger: number;
+  network: string;
+  contract_id: string | null;
+}
+
 export interface ActivityPage {
   events: PersistedVaultEvent[];
   next_cursor: string | null;
@@ -775,6 +781,21 @@ export class EventIndexer {
       })),
       next_cursor:
         hasMore && last ? encodeCursorPosition(last.ts, last.tx_hash, last.event_index) : null,
+    };
+  }
+
+  /**
+   * Return the durable ledger watermark processed by the indexer, scoped to
+   * the active Stellar network and vault contract.
+   */
+  async getWatermark(): Promise<IndexerWatermark> {
+    this.requirePersistence();
+    const persisted = await this.loadCursor();
+    const indexedThrough = Math.max(persisted, this.store.cursor || 0);
+    return {
+      indexed_through_ledger: indexedThrough,
+      network: String(config.STELLAR_NETWORK || "testnet"),
+      contract_id: config.VAULT_CONTRACT_ID ? String(config.VAULT_CONTRACT_ID) : null,
     };
   }
 

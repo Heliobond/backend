@@ -36,11 +36,20 @@ router.get("/:address/activity", async (req: Request, res: Response, next: NextF
       limit = parsed;
     }
 
-    const page = await indexer.getActivity(address, cursor, limit);
+    const [page, freshness] = await Promise.all([
+      indexer.getActivity(address, cursor, limit),
+      typeof indexer.getWatermark === "function" ? indexer.getWatermark() : Promise.resolve(null),
+    ]);
     res.json({
       address,
       events: page.events,
       next_cursor: page.next_cursor,
+      ...(freshness
+        ? {
+            indexed_through_ledger: freshness.indexed_through_ledger,
+            freshness,
+          }
+        : {}),
     });
   } catch (error) {
     next(error);
@@ -83,11 +92,20 @@ router.get(
         limit = parsed;
       }
 
-      const page = await indexer.getPendingWithdrawals(address, cursor, limit);
+      const [page, freshness] = await Promise.all([
+        indexer.getPendingWithdrawals(address, cursor, limit),
+        typeof indexer.getWatermark === "function" ? indexer.getWatermark() : Promise.resolve(null),
+      ]);
       res.json({
         address,
         pending_withdrawals: page.withdrawals,
         next_cursor: page.next_cursor,
+        ...(freshness
+          ? {
+              indexed_through_ledger: freshness.indexed_through_ledger,
+              freshness,
+            }
+          : {}),
       });
     } catch (error) {
       next(error);

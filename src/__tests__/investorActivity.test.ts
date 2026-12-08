@@ -5,11 +5,13 @@ import { errorHandler, ApiError } from "../middleware/errors";
 import { indexer } from "../lib/indexer";
 
 jest.mock("../lib/indexer", () => ({
-  indexer: { getActivity: jest.fn(), getPendingWithdrawals: jest.fn() },
+  indexer: { getActivity: jest.fn(), getPendingWithdrawals: jest.fn(), getWatermark: jest.fn() },
 }));
 
 const getActivity = indexer.getActivity as jest.Mock;
 const getPending = indexer.getPendingWithdrawals as jest.Mock;
+const getWatermark = indexer.getWatermark as jest.Mock;
+const WATERMARK = { indexed_through_ledger: 123456, network: "testnet", contract_id: "CVAULT123" };
 
 const app = express();
 app.use("/v1/investors", investorActivityRouter);
@@ -20,12 +22,21 @@ app.use(errorHandler);
 const ADDRESS = "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H";
 
 describe("GET /v1/investors/:address/activity", () => {
-  beforeEach(() => getActivity.mockResolvedValue({ events: [], next_cursor: null }));
+  beforeEach(() => {
+    getActivity.mockResolvedValue({ events: [], next_cursor: null });
+    getWatermark.mockResolvedValue(WATERMARK);
+  });
 
   it("returns the page from the indexer with the default limit", async () => {
     getActivity.mockResolvedValue({ events: [{ tx_hash: "t1" }], next_cursor: "abc" });
     const res = await request(app).get(`/v1/investors/${ADDRESS}/activity`).expect(200);
-    expect(res.body).toEqual({ address: ADDRESS, events: [{ tx_hash: "t1" }], next_cursor: "abc" });
+    expect(res.body).toEqual({
+      address: ADDRESS,
+      events: [{ tx_hash: "t1" }],
+      next_cursor: "abc",
+      indexed_through_ledger: WATERMARK.indexed_through_ledger,
+      freshness: WATERMARK,
+    });
     expect(getActivity).toHaveBeenCalledWith(ADDRESS, null, 50);
   });
 
@@ -59,7 +70,10 @@ describe("GET /v1/investors/:address/activity", () => {
 });
 
 describe("GET /v1/investors/:address/pending-withdrawals", () => {
-  beforeEach(() => getPending.mockReset());
+  beforeEach(() => {
+    getPending.mockReset();
+    getWatermark.mockResolvedValue(WATERMARK);
+  });
 
   it("returns pending withdrawals for the address", async () => {
     getPending.mockResolvedValue({
@@ -71,6 +85,8 @@ describe("GET /v1/investors/:address/pending-withdrawals", () => {
       address: ADDRESS,
       pending_withdrawals: [{ tx_hash: "q1", shares: 5 }],
       next_cursor: "next",
+      indexed_through_ledger: WATERMARK.indexed_through_ledger,
+      freshness: WATERMARK,
     });
     expect(getPending).toHaveBeenCalledWith(ADDRESS, null, 50);
   });

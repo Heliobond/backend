@@ -235,3 +235,22 @@ describe("getPendingWithdrawals()", () => {
     expect(query).not.toHaveBeenCalled();
   });
 });
+
+describe("getWatermark() (#1037)", () => {
+  it("returns the persisted ledger watermark scoped to network and vault contract", async () => {
+    cfg.STELLAR_NETWORK = "testnet";
+    cfg.VAULT_CONTRACT_ID = "CCONTRACT123";
+    query.mockResolvedValueOnce({ rows: [{ last_ledger: "987654" }] });
+    const wm = await indexer.getWatermark();
+    expect(wm).toEqual({
+      indexed_through_ledger: 987654,
+      network: "testnet",
+      contract_id: "CCONTRACT123",
+    });
+  });
+
+  it("rejects with 503 when persistence is disabled", async () => {
+    cfg.VAULT_EVENT_INDEXER_ENABLED = "false";
+    await expect(indexer.getWatermark()).rejects.toMatchObject({ status: 503 });
+  });
+});
