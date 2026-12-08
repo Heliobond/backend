@@ -1,47 +1,39 @@
 import { logger } from "./logger";
 
-interface QueueEntry {
-  promise: Promise<unknown>;
-  timestamp: number;
-}
-
-const queues = new Map<number, QueueEntry>();
-
-/** Max age of an in-flight entry before it is considered stuck and replaced */
-const CACHE_TTL_MS = 30_000;
+const tails = new Map<number, Promise<void>>();
 
 /**
- * Serialize concurrent requests for the same project.
- * The first request executes the handler; requests arriving while it is
- * in flight share its result. Nothing is cached once it settles.
+ * Serialize concurrent requests for the same project using a FIFO per-project
+ * async mutex (#866).
+ *
+ * Each caller runs its own handler exclusively after prior callers for the
+ * same projectId settle, and receives its own result (or error). Serialization
+ * holds for the entire lifetime of the critical section regardless of duration,
+ * while different projectIds run concurrently.
  */
 export async function withProjectLock<T>(projectId: number, handler: () => Promise<T>): Promise<T> {
-  const existing = queues.get(projectId);
+  const existing = tails.get(projectId);
+  const previous = existing ?? Promise.resolve();
 
   if (existing) {
-    const age = Date.now() - existing.timestamp;
-
-    // Check if cached entry has expired
-    if (age >= CACHE_TTL_MS) {
-      logger.debug("In-flight entry expired, removing", { projectId, age });
-      queues.delete(projectId);
-    } else {
-      logger.debug("Request queued, waiting for in-flight", { projectId });
-      return existing.promise as Promise<T>;
-    }
+    logger.debug("Request queued, waiting for in-flight project lock", { projectId });
   }
 
-  const entry: QueueEntry = {
-    promise: handler(),
-    timestamp: Date.now(),
-  };
-  queues.set(projectId, entry);
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
 
+  const tail = previous.then(() => current);
+  tails.set(projectId, tail);
+
+  await previous;
   try {
-    return (await entry.promise) as T;
+    return await handler();
   } finally {
-    if (queues.get(projectId) === entry) {
-      queues.delete(projectId);
+    release();
+    if (tails.get(projectId) === tail) {
+      tails.delete(projectId);
     }
   }
 }

@@ -16,71 +16,119 @@ describe("withProjectLock", () => {
     expect(result).toBe("test");
   });
 
-  it("should return same result for concurrent requests", async () => {
-    let callCount = 0;
-    const gate = deferred<string>();
-    const handler = async () => {
-      callCount++;
-      await gate.promise;
-      return "result";
-    };
-
-    const pending = Promise.all([
-      withProjectLock(1, handler),
-      withProjectLock(1, handler),
-      withProjectLock(1, handler),
-    ]);
-
-    await Promise.resolve();
-    expect(callCount).toBe(1);
-
-    gate.resolve("result");
-
-    const [r1, r2, r3] = await pending;
-    expect(r1).toBe("result");
-    expect(r2).toBe("result");
-    expect(r3).toBe("result");
-    expect(callCount).toBe(1);
-  });
-
-  it("should handle errors for concurrent requests", async () => {
-    let callCount = 0;
+  it("serializes heterogeneous concurrent callers and returns each caller's own result shape (#866)", async () => {
+    const events: string[] = [];
     const gate = deferred<void>();
-    const handler = async () => {
-      callCount++;
-      await gate.promise;
-      throw new Error("test error");
-    };
 
-    const pending = Promise.allSettled([
-      withProjectLock(1, handler),
-      withProjectLock(1, handler),
-      withProjectLock(1, handler),
-    ]);
+    const adminCall = withProjectLock(1, async () => {
+      events.push("admin:start");
+      await gate.promise;
+      events.push("admin:end");
+      return { route: "admin" as const, updated: true };
+    });
+
+    const batchCall = withProjectLock(1, async () => {
+      events.push("batch:start");
+      events.push("batch:end");
+      return { route: "batch" as const, items: [1, 2, 3] };
+    });
 
     await Promise.resolve();
-    expect(callCount).toBe(1);
+    expect(events).toEqual(["admin:start"]);
 
     gate.resolve();
 
-    const results = await pending;
-    expect(callCount).toBe(1);
-    expect(results.every((r) => r.status === "rejected")).toBe(true);
+    const [adminResult, batchResult] = await Promise.all([adminCall, batchCall]);
+    expect(events).toEqual(["admin:start", "admin:end", "batch:start", "batch:end"]);
+    expect(adminResult).toEqual({ route: "admin", updated: true });
+    expect(batchResult).toEqual({ route: "batch", items: [1, 2, 3] });
+  });
+
+  it("does not poison or deadlock queued callers when an earlier caller throws", async () => {
+    const gate = deferred<void>();
+    const first = withProjectLock(1, async () => {
+      await gate.promise;
+      throw new Error("first failed");
+    });
+    const second = withProjectLock(1, async () => "second succeeded");
+
+    gate.resolve();
+
+    const [r1, r2] = await Promise.allSettled([first, second]);
+    expect(r1.status).toBe("rejected");
+    expect(r2).toEqual({ status: "fulfilled", value: "second succeeded" });
+  });
+
+  it("keeps serialization active beyond 30 seconds for slow submissions (#866)", async () => {
+    jest.useFakeTimers();
+    try {
+      let active = 0;
+      let maxConcurrent = 0;
+      const order: string[] = [];
+
+      const slowFirst = withProjectLock(42, async () => {
+        active++;
+        maxConcurrent = Math.max(maxConcurrent, active);
+        order.push("slow:start");
+        await new Promise<void>((resolve) => setTimeout(resolve, 45_000));
+        order.push("slow:end");
+        active--;
+        return "slow-result";
+      });
+
+      await jest.advanceTimersByTimeAsync(35_000);
+
+      const second = withProjectLock(42, async () => {
+        active++;
+        maxConcurrent = Math.max(maxConcurrent, active);
+        order.push("second:start");
+        active--;
+        return "second-result";
+      });
+
+      await Promise.resolve();
+      expect(order).toEqual(["slow:start"]);
+      expect(maxConcurrent).toBe(1);
+
+      await jest.advanceTimersByTimeAsync(15_000);
+
+      const [r1, r2] = await Promise.all([slowFirst, second]);
+      expect(r1).toBe("slow-result");
+      expect(r2).toBe("second-result");
+      expect(order).toEqual(["slow:start", "slow:end", "second:start"]);
+      expect(maxConcurrent).toBe(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("should allow different projects concurrently", async () => {
-    let callCount = 0;
-    const handler = async () => {
-      callCount++;
-      await Promise.resolve();
-      return "result";
-    };
+    const gate1 = deferred<void>();
+    const gate2 = deferred<void>();
+    let active = 0;
+    let maxConcurrent = 0;
 
-    const [r1, r2] = await Promise.all([withProjectLock(1, handler), withProjectLock(2, handler)]);
+    const p1 = withProjectLock(1, async () => {
+      active++;
+      maxConcurrent = Math.max(maxConcurrent, active);
+      await gate1.promise;
+      active--;
+      return "p1";
+    });
+    const p2 = withProjectLock(2, async () => {
+      active++;
+      maxConcurrent = Math.max(maxConcurrent, active);
+      await gate2.promise;
+      active--;
+      return "p2";
+    });
 
-    expect(r1).toBe("result");
-    expect(r2).toBe("result");
-    expect(callCount).toBe(2);
+    await Promise.resolve();
+    expect(maxConcurrent).toBe(2);
+
+    gate1.resolve();
+    gate2.resolve();
+    expect(await Promise.all([p1, p2])).toEqual(["p1", "p2"]);
   });
 
   it("should allow new requests after completion", async () => {
