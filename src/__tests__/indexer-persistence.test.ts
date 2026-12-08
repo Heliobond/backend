@@ -161,7 +161,17 @@ describe("getPendingWithdrawals()", () => {
       ],
     });
     expect(await indexer.getPendingWithdrawals(` ${ADDRESS} `, null, 10)).toEqual({
-      withdrawals: [{ ledger: 9, tx_hash: "q1", address: ADDRESS, usdc: 12.5, shares: 5, ts: 77 }],
+      withdrawals: [
+        {
+          ledger: 9,
+          tx_hash: "q1",
+          event_index: 0,
+          address: ADDRESS,
+          usdc: 12.5,
+          shares: 5,
+          ts: 77,
+        },
+      ],
       next_cursor: null,
     });
     const [sql, params] = query.mock.calls[0];
@@ -200,7 +210,7 @@ describe("getPendingWithdrawals()", () => {
       ],
     });
     const first = await indexer.getPendingWithdrawals(ADDRESS, null, 1);
-    expect(first.withdrawals.map((item) => item.usdc)).toEqual([12]);
+    expect(first.withdrawals.map((item) => [item.usdc, item.event_index])).toEqual([[12, 2]]);
     expect(first.next_cursor).not.toBeNull();
 
     query.mockResolvedValueOnce({
@@ -217,7 +227,7 @@ describe("getPendingWithdrawals()", () => {
       ],
     });
     const second = await indexer.getPendingWithdrawals(ADDRESS, first.next_cursor, 1);
-    expect(second.withdrawals.map((item) => item.usdc)).toEqual([10]);
+    expect(second.withdrawals.map((item) => [item.usdc, item.event_index])).toEqual([[10, 1]]);
     expect(second.next_cursor).toBeNull();
     expect(query.mock.calls[1][1]).toEqual([ADDRESS, 78, "q1", 2, 2]);
     expect(query.mock.calls[1][0]).toContain(

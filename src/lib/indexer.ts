@@ -367,6 +367,7 @@ export interface ActivityPage {
 export interface PendingWithdrawal {
   ledger: number;
   tx_hash: string;
+  event_index: number;
   address: string;
   usdc: number;
   shares: number;
@@ -768,6 +769,7 @@ export class EventIndexer {
       withdrawals: page.map((row) => ({
         ledger: row.ledger,
         tx_hash: row.tx_hash,
+        event_index: row.event_index,
         address: row.address,
         usdc: row.usdc,
         shares: row.shares,
