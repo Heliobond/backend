@@ -1,4 +1,5 @@
 import { Router, Request, Response, NextFunction } from "express";
+import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { getTotalProjects } from "../lib/registry";
 import { getSolarData, getSatelliteData } from "./iot";
 import { computeScores } from "../lib/scoring";
@@ -9,11 +10,9 @@ import {
 } from "../lib/financial";
 import { getAuditLog } from "../lib/audit";
 import { ApiError, badRequest, maxProjectId } from "../middleware/errors";
-import {
-  buildImpactCertificate,
-  certificatePdf,
-  getImpactCertificatePublicKey,
-} from "../lib/impactCertificate";
+import { walletChallenge } from "../middleware/walletAuth";
+import { timingSafeCompare } from "../lib/timing-safe";
+import { buildImpactCertificate, certificatePdf } from "../lib/impactCertificate";
 
 const CARBON_OFFSET_FACTOR = 0.05;
 const CARBON_CREDIT_FACTOR = 0.5;
@@ -24,17 +23,50 @@ function validPeriod(value: unknown): value is string {
   return typeof value === "string" && /^\d{4}-Q[1-4]$/.test(value);
 }
 
-function assertCertificateAccess(req: Request, address: string): void {
-  const wallet = req.header("x-wallet-address")?.trim();
-  const adminKey = req.header("x-admin-api-key");
+const MAX_WALLET_TIMESTAMP_AGE_MS = 5 * 60 * 1000;
+
+function isAuthorizedAdminBearer(req: Request): boolean {
   const configuredAdminKey = process.env.ADMIN_API_KEY;
-  if (wallet !== address && (!configuredAdminKey || adminKey !== configuredAdminKey)) {
-    throw new ApiError(
-      403,
-      "forbidden",
-      "Only the wallet owner or an administrator may fetch an impact certificate.",
-    );
+  if (!configuredAdminKey) return false;
+  const authorization = req.headers.authorization ?? "";
+  return timingSafeCompare(authorization, `Bearer ${configuredAdminKey}`);
+}
+
+function isVerifiedWalletOwner(req: Request, address: string): boolean {
+  const wallet = req.header("x-wallet-address")?.trim();
+  const signature = req.header("x-wallet-signature")?.trim();
+  const timestamp = req.header("x-wallet-timestamp")?.trim();
+  if (!wallet || wallet !== address || !signature || !timestamp) return false;
+  if (!StrKey.isValidEd25519PublicKey(address)) return false;
+
+  const timestampMs = Number(timestamp);
+  if (
+    !Number.isFinite(timestampMs) ||
+    !Number.isInteger(timestampMs) ||
+    Math.abs(Date.now() - timestampMs) > MAX_WALLET_TIMESTAMP_AGE_MS
+  ) {
+    return false;
   }
+
+  try {
+    const keypair = Keypair.fromPublicKey(address);
+    const challenge = walletChallenge(timestamp, req.method, `${req.baseUrl}${req.path}`, "");
+    const signatureBytes = Buffer.from(signature, "base64");
+    return keypair.verify(Buffer.from(challenge, "utf8"), signatureBytes);
+  } catch {
+    return false;
+  }
+}
+
+function assertCertificateAccess(req: Request, address: string): void {
+  if (isAuthorizedAdminBearer(req) || isVerifiedWalletOwner(req, address)) {
+    return;
+  }
+  throw new ApiError(
+    403,
+    "forbidden",
+    "Only the authenticated wallet owner or an administrator may fetch an impact certificate.",
+  );
 }
 
 // Helper to collect all project details deterministically
