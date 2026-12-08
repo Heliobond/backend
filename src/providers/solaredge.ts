@@ -75,8 +75,15 @@ export class SolarEdgeProvider implements SolarDataProvider {
       power: data.siteCurrentPowerFlow?.PV?.currentPower,
     });
 
+    const currentPower = data.siteCurrentPowerFlow?.PV?.currentPower;
+    if (typeof currentPower !== "number" || !Number.isFinite(currentPower) || currentPower < 0) {
+      throw new Error(
+        `SolarEdge currentPowerFlow response missing valid numeric PV.currentPower for site ${siteId}`,
+      );
+    }
+
     return {
-      power: data.siteCurrentPowerFlow?.PV?.currentPower ?? 0,
+      power: currentPower,
       unit: data.siteCurrentPowerFlow?.unit ?? "W",
     };
   }
@@ -101,8 +108,15 @@ export class SolarEdgeProvider implements SolarDataProvider {
       peakPower: data.overview?.peakPower,
     });
 
+    const peakPower = data.overview?.peakPower;
+    if (typeof peakPower !== "number" || !Number.isFinite(peakPower) || peakPower <= 0) {
+      throw new Error(
+        `SolarEdge overview response missing valid numeric peakPower for site ${siteId}`,
+      );
+    }
+
     return {
-      peakPower: data.overview?.peakPower ?? 0,
+      peakPower,
       installationDate: data.overview?.installationDate,
     };
   }
