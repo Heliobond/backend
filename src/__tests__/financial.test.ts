@@ -411,4 +411,39 @@ describe("financial API routes", () => {
     const res = await request(app).get(`/api/financial/roi-comparison?ids=${ids}`).expect(400);
     expect(res.body.error.code).toBe("bad_request");
   });
+
+  it("rejects out-of-range and non-integer project_lifetime_years with 400 (#847)", async () => {
+    for (const bad of ["0", "-5", "1.5", "101", "1e8", "1e9", "500000000"]) {
+      const res = await request(app)
+        .get(`/api/financial/npv/1?project_lifetime_years=${bad}`)
+        .expect(400);
+      expect(res.body.error.code).toBe("bad_request");
+
+      const sensRes = await request(app)
+        .get(`/api/financial/sensitivity/1?project_lifetime_years=${bad}`)
+        .expect(400);
+      expect(sensRes.body.error.code).toBe("bad_request");
+    }
+  });
+
+  it("allows maximum project_lifetime_years (100) in bounded time (#847)", async () => {
+    const started = Date.now();
+    const res = await request(app)
+      .get("/api/financial/npv/1?project_lifetime_years=100")
+      .expect(200);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(res.body.discounted_cash_flows).toHaveLength(101);
+  });
+
+  it("throws RangeError in library when project_lifetime_years exceeds bounds (#847)", () => {
+    expect(() =>
+      calculateNPV(createDefaultFinancialInput(500, 80, { project_lifetime_years: 101 })),
+    ).toThrow(RangeError);
+    expect(() =>
+      calculateNPV(createDefaultFinancialInput(500, 80, { project_lifetime_years: 1.5 })),
+    ).toThrow(RangeError);
+    expect(() =>
+      calculateNPV(createDefaultFinancialInput(500, 80, { project_lifetime_years: 0 })),
+    ).toThrow(RangeError);
+  });
 });

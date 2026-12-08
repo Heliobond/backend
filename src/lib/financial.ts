@@ -91,6 +91,9 @@ export interface ROIComparisonResult {
   };
 }
 
+export const MIN_PROJECT_LIFETIME_YEARS = 1;
+export const MAX_PROJECT_LIFETIME_YEARS = 100;
+
 function round(n: number, decimals = 2): number {
   const factor = Math.pow(10, decimals);
   return Math.round(n * factor) / factor;
@@ -121,6 +124,16 @@ function buildCashFlows(input: FinancialInput): { rows: DiscountedCashFlow[]; ra
     salvage_value,
     tax_incentives,
   } = input;
+
+  if (
+    !Number.isInteger(project_lifetime_years) ||
+    project_lifetime_years < MIN_PROJECT_LIFETIME_YEARS ||
+    project_lifetime_years > MAX_PROJECT_LIFETIME_YEARS
+  ) {
+    throw new RangeError(
+      `project_lifetime_years must be an integer between ${MIN_PROJECT_LIFETIME_YEARS} and ${MAX_PROJECT_LIFETIME_YEARS}`,
+    );
+  }
 
   const rows: DiscountedCashFlow[] = [];
   const raw: RawCashFlow[] = [];

@@ -1,6 +1,8 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { getSolarData } from "./iot";
 import {
+  MIN_PROJECT_LIFETIME_YEARS,
+  MAX_PROJECT_LIFETIME_YEARS,
   createDefaultFinancialInput,
   calculateCostBenefit,
   calculatePaybackPeriod,
@@ -21,6 +23,20 @@ function parseOptionalFloat(raw: string | undefined, field: string): number | un
 
 function validatePositive(n: number | undefined, field: string): number | undefined {
   if (n !== undefined && n <= 0) throw badRequest(`${field} must be greater than 0`);
+  return n;
+}
+
+function validateProjectLifetimeYears(n: number | undefined): number | undefined {
+  if (n === undefined) return undefined;
+  if (
+    !Number.isInteger(n) ||
+    n < MIN_PROJECT_LIFETIME_YEARS ||
+    n > MAX_PROJECT_LIFETIME_YEARS
+  ) {
+    throw badRequest(
+      `project_lifetime_years must be an integer between ${MIN_PROJECT_LIFETIME_YEARS} and ${MAX_PROJECT_LIFETIME_YEARS}`,
+    );
+  }
   return n;
 }
 
@@ -62,9 +78,8 @@ function buildFinancialInput(projectId: number, req: Request) {
       "discount_rate",
     ),
     inflation_rate: parseOptionalFloat(req.query.inflation_rate as string, "inflation_rate"),
-    project_lifetime_years: validatePositive(
+    project_lifetime_years: validateProjectLifetimeYears(
       parseOptionalFloat(req.query.project_lifetime_years as string, "project_lifetime_years"),
-      "project_lifetime_years",
     ),
     tax_incentives: parseOptionalFloat(req.query.tax_incentives as string, "tax_incentives"),
     salvage_value: parseOptionalFloat(req.query.salvage_value as string, "salvage_value"),
