@@ -14,7 +14,7 @@ describe("SolarEdge power unit normalization (#1018)", () => {
     expect(normalizePowerToKw(0.0025, "MW")).toBeCloseTo(2.5, 6);
 
     const provider = new SolarEdgeProvider();
-    const creds = { api_key: "test-key", metadata: { site_id: "site-1" } };
+    const creds = { project_id: 1, provider: "solaredge", api_key: "test-key", metadata: { site_id: "site-1" } };
 
     const makeMockFetch = (currentPower: number, unit: string) =>
       jest.fn(async (url: string) => {
@@ -51,7 +51,7 @@ describe("SolarEdge power unit normalization (#1018)", () => {
 
   it("rejects unsupported units with a clear diagnostic error", async () => {
     const provider = new SolarEdgeProvider();
-    const creds = { api_key: "test-key", metadata: { site_id: "site-2" } };
+    const creds = { project_id: 1, provider: "solaredge", api_key: "test-key", metadata: { site_id: "site-2" } };
 
     global.fetch = jest.fn(async (url: string) => {
       if (url.includes("currentPowerFlow.json")) {
