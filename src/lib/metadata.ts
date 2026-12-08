@@ -44,6 +44,21 @@ export class MetadataValidationError extends Error {
 const store = new Map<number, ProjectMetadata>();
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidCalendarDate(value: string): boolean {
+  if (!ISO_DATE.test(value)) return false;
+  const [yearStr, monthStr, dayStr] = value.split("-");
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
 export const MAX_METADATA_NAME_LENGTH = 255;
 export const MAX_CUSTOM_FIELDS = 50;
 export const MAX_CUSTOM_SERIALIZED_BYTES = 8 * 1024;
@@ -109,7 +124,7 @@ export function validateMetadata(input: MetadataInput): Omit<ProjectMetadata, "p
   if (typeof description !== "string") {
     throw new MetadataValidationError("description must be a string");
   }
-  if (typeof installation_date !== "string" || !ISO_DATE.test(installation_date) || Number.isNaN(Date.parse(installation_date))) {
+  if (typeof installation_date !== "string" || !isValidCalendarDate(installation_date)) {
     throw new MetadataValidationError("installation_date must be a valid ISO date (YYYY-MM-DD)");
   }
 
