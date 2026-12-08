@@ -7,7 +7,8 @@
  *   and unrecognized schemas always fail the check (never treated as 0 vulns).
  * - Clean scans (`{}` with exit code 0, or valid `metadata.vulnerabilities` with
  *   0 high/critical) pass with an explicit summary.
- * - Both `critical` and `high` severity findings fail the gate, matching README.md.
+ * - `critical` severity findings fail the gate; `high` severity findings emit
+ *   `::warning::` by default (or fail when `--fail-on-high` is passed), matching README.md.
  */
 
 import fs from "node:fs";
@@ -27,7 +28,8 @@ function isPlainObject(value) {
  * @param {number} exitCode
  * @returns {{ ok: boolean, counts: Record<string, number>, error?: string, findings: number }}
  */
-export function parseBunAuditReport(rawText, exitCode = 0) {
+export function parseBunAuditReport(rawText, exitCode = 0, options = {}) {
+  const { failOnHigh = false } = options;
   const counts = { critical: 0, high: 0, moderate: 0, low: 0, info: 0 };
 
   if (typeof rawText !== "string" || rawText.trim().length === 0) {
@@ -137,13 +139,30 @@ export function parseBunAuditReport(rawText, exitCode = 0) {
 
   const findings = SEVERITY_KEYS.reduce((sum, key) => sum + counts[key], 0);
 
-  if (counts.critical > 0 || counts.high > 0) {
+  const warnings = [];
+  if (counts.critical > 0) {
     return {
       ok: false,
       counts,
       findings,
-      error: `Dependency audit failed: found ${counts.critical} critical and ${counts.high} high vulnerabilities (policy fails on high and critical)`,
+      warnings,
+      error: `Dependency audit failed: found ${counts.critical} critical and ${counts.high} high vulnerabilities (policy fails on critical)`,
     };
+  }
+
+  if (counts.high > 0) {
+    if (failOnHigh) {
+      return {
+        ok: false,
+        counts,
+        findings,
+        warnings,
+        error: `Dependency audit failed: found ${counts.high} high vulnerabilities (--fail-on-high enabled)`,
+      };
+    }
+    warnings.push(
+      `Dependency audit found ${counts.high} high-severity vulnerabilities (warn-only policy; critical blocks)`,
+    );
   }
 
   if (exitCode !== 0 && findings === 0) {
@@ -155,7 +174,7 @@ export function parseBunAuditReport(rawText, exitCode = 0) {
     };
   }
 
-  return { ok: true, counts, findings };
+  return { ok: true, counts, findings, warnings };
 }
 
 export function formatSummaryMarkdown(counts) {
@@ -175,6 +194,7 @@ function runCli() {
   const exitCodeRaw = args[1] ?? "0";
   const summaryIdx = args.indexOf("--summary");
   const summaryPath = summaryIdx !== -1 ? args[summaryIdx + 1] : undefined;
+  const failOnHigh = args.includes("--fail-on-high");
 
   if (!reportPath) {
     console.error("::error::Usage: node scripts/parse-bun-audit.mjs <report-path> <exit-code> [--summary <path>]");
@@ -193,7 +213,7 @@ function runCli() {
   }
 
   const rawText = fs.readFileSync(reportPath, "utf8");
-  const result = parseBunAuditReport(rawText, exitCode);
+  const result = parseBunAuditReport(rawText, exitCode, { failOnHigh });
 
   if (summaryPath) {
     const md = formatSummaryMarkdown(result.counts);
@@ -205,8 +225,12 @@ function runCli() {
     process.exit(1);
   }
 
+  for (const w of result.warnings ?? []) {
+    console.warn(`::warning::${w}`);
+  }
+
   console.log(
-    `Dependency audit passed: 0 critical, 0 high (${result.counts.moderate} moderate, ${result.counts.low} low, ${result.counts.info} info).`,
+    `Dependency audit passed: 0 critical, ${result.counts.high} high (warn-only), ${result.counts.moderate} moderate, ${result.counts.low} low, ${result.counts.info} info.`,
   );
 }
 

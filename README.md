@@ -349,7 +349,7 @@ bun run test         # jest suite
 
 ## Dependency Audit
 
-Dependency vulnerability checks run in the CI workflow for every pull request using `bun audit --json` validated by `scripts/parse-bun-audit.mjs`. The gate fails closed on scanner errors, empty/unparseable output, unrecognized schemas, or any **high** or **critical** dependency vulnerabilities. Moderate and low findings are still included in the workflow summary for visibility.
+Dependency vulnerability checks run in the CI workflow for every pull request using `bun audit --json` validated by `scripts/parse-bun-audit.mjs`. The gate fails closed on scanner errors, empty/unparseable output, unrecognized schemas, or any **critical** dependency vulnerabilities. **High** severity findings emit a workflow warning (`::warning::`) by default (pass `--fail-on-high` to block on high as well), and moderate/low findings are included in the workflow summary for visibility.
 
 Run the same audit locally before opening a PR:
 

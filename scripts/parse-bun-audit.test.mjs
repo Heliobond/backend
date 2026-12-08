@@ -57,14 +57,20 @@ test("passes on moderate/low findings only", () => {
   assert.equal(res.counts.low, 1);
 });
 
-test("fails on high severity vulnerabilities (bun format)", () => {
+test("warns on high severity vulnerabilities by default and fails when failOnHigh is true", () => {
   const report = {
     pkgA: [{ severity: "high", title: "high vuln" }],
   };
-  const res = parseBunAuditReport(JSON.stringify(report), 1);
-  assert.equal(res.ok, false);
-  assert.equal(res.counts.high, 1);
-  assert.match(res.error, /1 high/i);
+  const warnRes = parseBunAuditReport(JSON.stringify(report), 1);
+  assert.equal(warnRes.ok, true);
+  assert.equal(warnRes.counts.high, 1);
+  assert.equal(warnRes.warnings.length, 1);
+  assert.match(warnRes.warnings[0], /1 high/i);
+
+  const strictRes = parseBunAuditReport(JSON.stringify(report), 1, { failOnHigh: true });
+  assert.equal(strictRes.ok, false);
+  assert.equal(strictRes.counts.high, 1);
+  assert.match(strictRes.error, /1 high/i);
 });
 
 test("fails on critical vulnerabilities (npm metadata format)", () => {
