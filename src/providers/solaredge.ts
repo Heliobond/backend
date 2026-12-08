@@ -12,6 +12,33 @@ import { logger } from "../lib/logger";
  * - api_key: SolarEdge API key
  * - metadata.site_id: SolarEdge site identifier
  */
+/**
+ * Convert a SolarEdge power reading into kilowatts using the returned unit (#1018).
+ * Throws a descriptive error on unknown/unsupported units so the provider registry
+ * falls back cleanly instead of silently assuming watts.
+ */
+export function normalizePowerToKw(power: number, unit: unknown): number {
+  if (typeof unit !== "string" || unit.trim().length === 0) {
+    throw new Error(`SolarEdge returned missing or invalid power unit: ${String(unit)}`);
+  }
+  switch (unit.trim().toLowerCase()) {
+    case "w":
+    case "watt":
+    case "watts":
+      return power / 1000;
+    case "kw":
+    case "kilowatt":
+    case "kilowatts":
+      return power;
+    case "mw":
+    case "megawatt":
+    case "megawatts":
+      return power * 1000;
+    default:
+      throw new Error(`SolarEdge returned unsupported power unit: "${unit}"`);
+  }
+}
+
 export class SolarEdgeProvider implements SolarDataProvider {
   readonly name = "solaredge";
   readonly priority = 1; // Highest priority
@@ -36,7 +63,7 @@ export class SolarEdgeProvider implements SolarDataProvider {
     const rawPayload = { powerData, overviewData, fetched_at: Date.now() };
 
     // Extract metrics
-    const power_output_kw = (powerData.power ?? 0) / 1000; // Convert W to kW
+    const power_output_kw = normalizePowerToKw(powerData.power ?? 0, powerData.unit);
     const max_power_kw = (overviewData.peakPower ?? 0) / 1000;
     const efficiency_pct =
       max_power_kw > 0 ? Math.min(100, (power_output_kw / max_power_kw) * 100) : 0;
