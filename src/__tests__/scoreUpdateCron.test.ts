@@ -87,7 +87,9 @@ jest.mock("../config", () => ({
   },
 }));
 
-import { recordScoreHistory } from "../lib/history";
+import { recordScoreHistory, getHistory } from "../lib/history";
+import { sendAlertIfSignificant } from "../lib/email";
+import { broadcastScoreUpdate } from "../lib/websocket";
 import { triggerWebhooks } from "../lib/webhooks";
 import { runHourlyScoreUpdate } from "../lib/scoreUpdateCron";
 import { resetIdempotencyState } from "../lib/scoreService";
@@ -101,7 +103,7 @@ import { getSolarData } from "../lib/iot";
 import { fetchSatelliteWithFallback } from "../lib/satellite-sources";
 import { computeScores } from "../lib/scoring";
 import { recordCronRun } from "../lib/health";
-import { markFailed } from "../lib/duplicate-detection";
+import { markCompleted, markFailed } from "../lib/duplicate-detection";
 
 describe("runHourlyScoreUpdate (cron job execution flow)", () => {
   beforeEach(() => {
@@ -294,5 +296,25 @@ describe("runHourlyScoreUpdate (cron job execution flow)", () => {
       expect(markFailed).not.toHaveBeenCalled();
       expect(recordCronRun).toHaveBeenCalledWith("score-update", "success");
     });
+  });
+
+  it("isolates email alert failures so confirmed on-chain updates still succeed (#979)", async () => {
+    (getTotalProjects as jest.Mock).mockResolvedValue(1);
+    (computeScores as jest.Mock).mockReturnValue({ credit_quality: 82, green_impact: 78 });
+    (updateImpactScore as jest.Mock).mockResolvedValue("tx_confirmed_979");
+    (getHistory as jest.Mock).mockReturnValue([
+      { credit_quality: 50, green_impact: 50, timestamp: 1 },
+      { credit_quality: 82, green_impact: 78, timestamp: 2 },
+    ]);
+    (sendAlertIfSignificant as jest.Mock).mockRejectedValueOnce(new Error("SMTP template render crash"));
+
+    await runHourlyScoreUpdate();
+
+    expect(markFailed).not.toHaveBeenCalled();
+    expect(markCompleted).toHaveBeenCalledWith(1, "k");
+    expect(broadcastScoreUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ project_id: 1, credit_quality: 82, green_impact: 78 }),
+    );
+    expect(recordCronRun).toHaveBeenCalledWith("score-update", "success");
   });
 });
