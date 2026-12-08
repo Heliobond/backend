@@ -58,13 +58,13 @@ function validateLocation(raw: unknown): GeoLocation {
   }
   const result: GeoLocation = { label: loc.label.trim() };
   if (loc.latitude !== undefined) {
-    if (typeof loc.latitude !== "number" || loc.latitude < -90 || loc.latitude > 90) {
+    if (typeof loc.latitude !== "number" || !Number.isFinite(loc.latitude) || loc.latitude < -90 || loc.latitude > 90) {
       throw new MetadataValidationError("location.latitude must be a number between -90 and 90");
     }
     result.latitude = loc.latitude;
   }
   if (loc.longitude !== undefined) {
-    if (typeof loc.longitude !== "number" || loc.longitude < -180 || loc.longitude > 180) {
+    if (typeof loc.longitude !== "number" || !Number.isFinite(loc.longitude) || loc.longitude < -180 || loc.longitude > 180) {
       throw new MetadataValidationError("location.longitude must be a number between -180 and 180");
     }
     result.longitude = loc.longitude;
@@ -85,6 +85,9 @@ function validateCustom(raw: unknown): Record<string, string | number | boolean>
   for (const [key, value] of entries) {
     if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
       throw new MetadataValidationError(`custom.${key} must be a string, number or boolean`);
+    }
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      throw new MetadataValidationError(`custom.${key} must be a finite number`);
     }
     out[key] = value;
   }
