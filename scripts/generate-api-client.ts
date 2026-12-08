@@ -8,7 +8,7 @@
 import { mkdirSync, writeFileSync, existsSync, rmSync, readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { execSync } from "node:child_process";
+import { runToolWithArgs } from "../src/lib/apiClientExec";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -21,14 +21,9 @@ const clientIndexPath = resolve(clientSrcDir, "index.ts");
 const clientPackageJsonPath = resolve(clientPackageRoot, "package.json");
 const clientTsconfigPath = resolve(clientPackageRoot, "tsconfig.json");
 
-function runCommand(cmd: string, cwd: string = projectRoot): void {
-  console.log(`🔧 Running: ${cmd}`);
-  try {
-    execSync(cmd, { cwd, stdio: "inherit" });
-  } catch (error) {
-    console.error(`❌ Command failed: ${cmd}`);
-    throw error;
-  }
+function runTool(tool: string, args: string[], cwd: string = projectRoot): void {
+  console.log(`🔧 Running: ${tool} ${args.join(" ")}`);
+  runToolWithArgs(tool, args, cwd);
 }
 
 function main(): void {
@@ -49,7 +44,7 @@ function main(): void {
 
     // Generate TypeScript types using openapi-typescript
     console.log("🔄 Generating TypeScript types...");
-    runCommand(`bunx openapi-typescript ${specPath} -o ${clientTypesPath}`, projectRoot);
+    runTool("openapi-typescript", [specPath, "-o", clientTypesPath], projectRoot);
 
     // Create the main index.ts that exports the client
     const indexContent = `/**
@@ -218,7 +213,7 @@ The client version follows the backend's OpenAPI spec version (info.version).
     writeFileSync(resolve(clientPackageRoot, "README.md"), readme, "utf-8");
 
     // Match the repo's formatting so regenerated files are byte-identical to committed ones.
-    runCommand(`bunx prettier --write "${clientSrcDir}/*.ts"`, projectRoot);
+    runTool("prettier", ["--write", clientTypesPath, clientIndexPath], projectRoot);
 
     console.log("✅ API client package generated at packages/api-client");
     console.log("📝 Next: bun run api-client:build");
