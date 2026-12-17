@@ -2,7 +2,8 @@ import request from "supertest";
 import express, { Express } from "express";
 import benchmarkingRouter from "../routes/benchmarking";
 import { errorHandler } from "../middleware/errors";
-import { initBenchmarkSamples } from "../lib/benchmarking";
+import { calculatePercentile, initBenchmarkSamples, recordSample } from "../lib/benchmarking";
+import { clearHistoryStore, recordScoreHistory } from "../lib/history";
 
 function buildApp(): Express {
   const app = express();
@@ -148,5 +149,54 @@ describe("benchmarking routes", () => {
 
   it("GET /api/benchmarking/:id — 400 for invalid id", async () => {
     await request(app).get("/api/benchmarking/abc").expect(400);
+  });
+});
+
+describe("benchmark rank and history", () => {
+  beforeEach(() => {
+    initBenchmarkSamples(0);
+    clearHistoryStore();
+  });
+
+  it("uses midranks and gives every tied sample half weight", () => {
+    const metric = "credit_quality";
+    expect(calculatePercentile(60, metric)).toBe(0);
+    recordSample(metric, 60);
+    expect(calculatePercentile(60, metric)).toBe(50);
+    recordSample(metric, 60);
+    expect(calculatePercentile(60, metric)).toBe(50);
+    recordSample(metric, 20);
+    recordSample(metric, 80);
+    expect(calculatePercentile(60, metric)).toBe(50);
+    expect(calculatePercentile(80, metric)).toBe(88);
+    expect(calculatePercentile(90, metric)).toBe(100);
+  });
+
+  it("keeps evaluation and alerts from adding samples", async () => {
+    const app = buildApp();
+    const path = "/api/benchmarking/1/percentiles?metric=credit_quality";
+    recordSample("credit_quality", 42);
+    const first = await request(app).get(path).expect(200);
+    await request(app).get("/api/benchmarking/1").expect(200);
+    await request(app).get("/api/benchmarking/1/alerts").expect(200);
+    const second = await request(app).get(path).expect(200);
+
+    expect(second.body).toEqual(first.body);
+    expect(second.body.total_projects_sampled).toBe(1);
+  });
+
+  it("returns a combined trend from both historical scores", async () => {
+    const now = Date.now();
+    recordScoreHistory(1, 49, 51, now - 1000);
+    recordScoreHistory(1, 51, 56, now);
+    const res = await request(buildApp())
+      .get("/api/benchmarking/1/trend?metric=combined_score&benchmark=combined_score")
+      .expect(200);
+
+    expect(res.body.history).toEqual([
+      { timestamp: now - 1000, value: 100 },
+      { timestamp: now, value: 107 },
+    ]);
+    expect(res.body.trend_direction).toBe("improving");
   });
 });

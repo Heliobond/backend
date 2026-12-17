@@ -1,7 +1,9 @@
 import request from "supertest";
-import express from "express";
+import express, { Request, Response } from "express";
 import cookieParser from "cookie-parser";
-import { csrfProtection, resetCsrfStore } from "../middleware/csrf";
+import { csrfProtection, generateCsrfToken, resetCsrfStore } from "../middleware/csrf";
+
+const allowedOrigin = "http://localhost:3000";
 
 describe("CSRF protection middleware", () => {
   let app: express.Express;
@@ -15,6 +17,16 @@ describe("CSRF protection middleware", () => {
     app.get("/test", (_req, res) => res.json({ ok: true }));
     app.post("/test", (_req, res) => res.json({ ok: true }));
   });
+
+  async function startSession() {
+    const agent = request.agent(app);
+    const response = await agent.get("/test").expect(200);
+    const rawCookies = response.headers["set-cookie"];
+    const cookies = Array.isArray(rawCookies) ? rawCookies : [rawCookies];
+    const cookie = cookies.find((value: string) => value.startsWith("XSRF-TOKEN="));
+    if (!cookie) throw new Error("Missing CSRF token cookie");
+    return { agent, token: cookie.split(";")[0].slice("XSRF-TOKEN=".length) };
+  }
 
   it("allows GET requests without CSRF token", async () => {
     const res = await request(app).get("/test");
@@ -44,28 +56,17 @@ describe("CSRF protection middleware", () => {
   });
 
   it("accepts POST requests with valid CSRF token in header", async () => {
-    // Use an agent so the CSRF session + XSRF-TOKEN cookies set on GET are
-    // carried on the subsequent POST (the store is keyed by session cookie).
-    const agent = request.agent(app);
-    const getRes = await agent.get("/test");
-    const cookies = Array.isArray(getRes.headers["set-cookie"])
-      ? getRes.headers["set-cookie"]
-      : [getRes.headers["set-cookie"]];
-    const cookie = cookies.find((c: string) => c.startsWith("XSRF-TOKEN="));
-    const token = cookie?.split("=")[1]?.split(";")[0];
-
-    const postRes = await agent.post("/test").set("X-CSRF-Token", token!).send({});
+    const { agent, token } = await startSession();
+    const postRes = await agent
+      .post("/test")
+      .set("Origin", allowedOrigin)
+      .set("X-CSRF-Token", token)
+      .send({});
     expect(postRes.status).toBe(200);
   });
 
   it("rejects POST requests with invalid CSRF token", async () => {
-    const agent = request.agent(app);
-    const getRes = await agent.get("/test");
-    const cookies = Array.isArray(getRes.headers["set-cookie"])
-      ? getRes.headers["set-cookie"]
-      : [getRes.headers["set-cookie"]];
-    const cookie = cookies.find((c: string) => c.startsWith("XSRF-TOKEN="));
-
+    const { agent } = await startSession();
     const postRes = await agent.post("/test").set("X-CSRF-Token", "invalid-token").send({});
     expect(postRes.status).toBe(403);
     expect(postRes.body).toEqual({
@@ -77,15 +78,40 @@ describe("CSRF protection middleware", () => {
   });
 
   it("accepts POST requests with CSRF token in body", async () => {
-    const agent = request.agent(app);
-    const getRes = await agent.get("/test");
-    const cookies = Array.isArray(getRes.headers["set-cookie"])
-      ? getRes.headers["set-cookie"]
-      : [getRes.headers["set-cookie"]];
-    const cookie = cookies.find((c: string) => c.startsWith("XSRF-TOKEN="));
-    const token = cookie?.split("=")[1]?.split(";")[0];
-
-    const postRes = await agent.post("/test").send({ _csrf: token });
+    const { agent, token } = await startSession();
+    const postRes = await agent
+      .post("/test")
+      .set("Referer", allowedOrigin + "/dashboard")
+      .send({ _csrf: token });
     expect(postRes.status).toBe(200);
+  });
+  it.each([
+    undefined,
+    "https://localhost:3000",
+    "http://localhost:3001",
+    allowedOrigin + "/path",
+    "garbage",
+  ])("rejects a request with a valid token and disallowed origin %s", async (origin) => {
+    const { agent, token } = await startSession();
+    const post = agent.post("/test").set("X-CSRF-Token", token);
+    if (origin !== undefined) post.set("Origin", origin).set("Referer", allowedOrigin);
+
+    const res = await post.send({}).expect(403);
+    expect(res.body.error.code).toBe("csrf_origin_invalid");
+  });
+
+  it("evicts the oldest live session when issuing tokens at capacity", async () => {
+    const { agent: oldest, token } = await startSession();
+    const req = { cookies: {} } as Request;
+    const res = { cookie: () => undefined } as unknown as Response;
+    for (let i = 0; i < 10_000; i++) generateCsrfToken(req, res);
+
+    const blocked = await oldest
+      .post("/test")
+      .set("Origin", allowedOrigin)
+      .set("X-CSRF-Token", token)
+      .send({})
+      .expect(403);
+    expect(blocked.body.error.code).toBe("csrf_token_invalid");
   });
 });
