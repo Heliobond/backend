@@ -90,9 +90,23 @@ The backend runs these workflows:
 | `repository_dispatch` type `deploy`    | production  |
 | Manual `workflow_dispatch`             | your choice |
 
-`release.yml` already fires a `repository_dispatch` with `event_type=deploy`
-after a manual release, so a manual release reaches production without a second
-step.
+Both automatic and manual releases dispatch `deploy` with the release commit
+SHA, so the production build uses the published commit even if `main` advances.
+The backend package stays private. Automatic releases create GitHub releases and
+Git tags, while the API client publishes separately to GitHub Packages.
+
+Use Node 24 to run `bash scripts/release-dry-run.sh` locally. CI runs the same
+check on pull requests. It loads the configured plugins from the pinned
+semantic-release distribution and exercises commit analysis and release notes
+against a temporary Git repository. GitHub publishing credentials are required
+only in the release job.
+
+### Deployment quality gate
+
+For every trigger, a read-only job builds, lints, and tests the exact commit
+selected for deployment. The job must pass before an image can be pushed to
+GHCR. The deployment job requires the image build to succeed, so a failed or
+cancelled validation prevents a rollout to either environment.
 
 ### Image registry
 

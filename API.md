@@ -793,6 +793,10 @@ Evaluates project performance trajectory relative to a benchmark over time.
 
 ## 9. Financial Analysis & Modeling
 
+Financial responses use `null` for an undefined internal rate of return
+(`irr`) or a benefit-cost ratio whose total cost is zero. A project whose
+incentives cover its initial cost reaches payback at year zero.
+
 ### `GET /v1/financial/cost-benefit/:id`
 
 Detailed cost-benefit analysis breakdown over the project lifetime.

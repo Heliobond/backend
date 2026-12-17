@@ -5,6 +5,8 @@ import { errorBody } from "./errors";
 
 const CSRF_TOKEN_LENGTH = 32;
 const CSRF_TOKEN_EXPIRY_MS = 60 * 60 * 1000;
+const MAX_CSRF_SESSIONS = 10_000;
+const CSRF_CLEANUP_INTERVAL_MS = 60_000;
 const SESSION_COOKIE_NAME = "CSRF-SESSION";
 
 // Machine-to-machine POSTs that carry no cookies or session, so there is
@@ -24,6 +26,7 @@ interface CsrfTokenEntry {
 }
 
 const tokenStore = new Map<string, CsrfTokenEntry>();
+let nextCsrfCleanup = 0;
 
 function generateToken(): string {
   return crypto.randomBytes(CSRF_TOKEN_LENGTH).toString("hex");
@@ -42,6 +45,8 @@ function timingSafeCompare(a: string, b: string): boolean {
 
 function cleanExpiredTokens(): void {
   const now = Date.now();
+  if (now < nextCsrfCleanup) return;
+  nextCsrfCleanup = now + CSRF_CLEANUP_INTERVAL_MS;
   for (const [key, entry] of tokenStore) {
     if (now - entry.createdAt > CSRF_TOKEN_EXPIRY_MS) {
       tokenStore.delete(key);
@@ -67,24 +72,27 @@ function getSessionId(req: Request): string | undefined {
 export function generateCsrfToken(req: Request, res: Response): string {
   cleanExpiredTokens();
 
-  let sessionId = getSessionId(req);
-  if (!sessionId) {
-    sessionId = generateSessionId();
-    const opts = getCookieOptions();
-    res.cookie(SESSION_COOKIE_NAME, sessionId, {
-      ...opts,
-      httpOnly: true,
-      path: "/",
-    });
-  }
-
-  const existing = tokenStore.get(sessionId);
+  const sessionId = getSessionId(req);
+  const existing = sessionId ? tokenStore.get(sessionId) : undefined;
   if (existing && Date.now() - existing.createdAt < CSRF_TOKEN_EXPIRY_MS) {
     return existing.token;
   }
+  if (sessionId) tokenStore.delete(sessionId);
+
+  const newSessionId = generateSessionId();
+  res.cookie(SESSION_COOKIE_NAME, newSessionId, {
+    ...getCookieOptions(),
+    httpOnly: true,
+    path: "/",
+  });
+
+  if (tokenStore.size >= MAX_CSRF_SESSIONS) {
+    const oldestSession = tokenStore.keys().next().value;
+    if (oldestSession !== undefined) tokenStore.delete(oldestSession);
+  }
 
   const token = generateToken();
-  tokenStore.set(sessionId, { token, createdAt: Date.now() });
+  tokenStore.set(newSessionId, { token, createdAt: Date.now() });
   return token;
 }
 
@@ -98,6 +106,17 @@ export function setCsrfCookie(req: Request, res: Response): void {
   });
 }
 
+function parseHttpOrigin(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    if ((url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password) {
+      return url.origin;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 export function csrfProtection(req: Request, res: Response, next: NextFunction): void {
   if (isCsrfExemptPath(req.path)) {
     next();
@@ -109,6 +128,10 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
     setCsrfCookie(req, res);
     return next();
   }
+
+  const sessionId = getSessionId(req);
+  const stored = sessionId ? tokenStore.get(sessionId) : undefined;
+  cleanExpiredTokens();
 
   const headerToken =
     (req.headers["x-csrf-token"] as string | undefined) ||
@@ -124,20 +147,22 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
     return;
   }
 
-  if (!cookieToken || !timingSafeCompare(token, cookieToken)) {
+  if (
+    typeof token !== "string" ||
+    typeof cookieToken !== "string" ||
+    !timingSafeCompare(token, cookieToken)
+  ) {
     res
       .status(403)
       .json(errorBody("csrf_token_invalid", "CSRF token does not match the cookie token"));
     return;
   }
 
-  const sessionId = getSessionId(req);
   if (!sessionId) {
     res.status(403).json(errorBody("csrf_token_invalid", "CSRF session is missing"));
     return;
   }
 
-  const stored = tokenStore.get(sessionId);
   if (!stored || !timingSafeCompare(stored.token, token)) {
     res.status(403).json(errorBody("csrf_token_invalid", "CSRF token is invalid or expired"));
     return;
@@ -149,26 +174,19 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
     return;
   }
 
-  const origin = req.headers.origin || req.headers.referer;
-  const allowedOrigins = (config.CORS_ORIGINS || config.FRONTEND_URL || "")
+  const originHeader = req.get("origin");
+  const origin = parseHttpOrigin(originHeader ?? req.get("referer") ?? "");
+  const allowedOrigins = (config.CORS_ORIGINS || config.FRONTEND_URL)
     .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+    .map((value) => parseHttpOrigin(value.trim()));
 
-  if (origin && allowedOrigins.length > 0) {
-    const originUrl = new URL(origin);
-    const isAllowed = allowedOrigins.some((allowed) => {
-      try {
-        const allowedUrl = new URL(allowed);
-        return originUrl.hostname === allowedUrl.hostname;
-      } catch {
-        return origin === allowed;
-      }
-    });
-    if (!isAllowed) {
-      res.status(403).json(errorBody("csrf_origin_invalid", "Request origin is not allowed"));
-      return;
-    }
+  if (
+    !origin ||
+    (originHeader !== undefined && originHeader !== origin) ||
+    !allowedOrigins.includes(origin)
+  ) {
+    res.status(403).json(errorBody("csrf_origin_invalid", "Request origin is not allowed"));
+    return;
   }
 
   next();
@@ -176,4 +194,5 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
 
 export function resetCsrfStore(): void {
   tokenStore.clear();
+  nextCsrfCleanup = 0;
 }
