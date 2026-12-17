@@ -49,6 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       environment: ${{ steps.resolve.outputs.environment }}
+      sha: ${{ steps.resolve.outputs.sha }}
     steps:
       - name: Resolve environment
         id: resolve
@@ -56,6 +57,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_ENVIRONMENT: ${{ github.event.inputs.environment }}
           REF: ${{ github.ref }}
+          DISPATCH_SHA: ${{ github.event.client_payload.ref }}
         run: |
           case "$EVENT_NAME" in
             release|repository_dispatch) target=production ;;
@@ -69,19 +71,53 @@ jobs:
               ;;
             *) target=staging ;;
           esac
+          sha="$GITHUB_SHA"
+          if [[ "$EVENT_NAME" == repository_dispatch && -n "$DISPATCH_SHA" ]]; then
+            if [[ ! "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Expected a commit SHA in client_payload.ref"
+              exit 1
+            fi
+            sha="$DISPATCH_SHA"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "environment=$target" >> "$GITHUB_OUTPUT"
           echo "Deploying to $target"
+
+  test:
+    name: Validate deployment commit
+    needs: target
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.x"
+
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - run: bun run lint
+      - run: bun run test
 
   # ── Build the image and push it to GHCR ────────────────────────────────────
   build-and-push:
     name: Build and push image
-    needs: target
+    needs: [target, test]
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.meta.outputs.tags }}
       digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
@@ -98,11 +134,13 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          labels: org.opencontainers.image.revision=${{ needs.target.outputs.sha }}
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha,format=long
+            type=sha,format=long,enable=${{ github.event_name != 'repository_dispatch' }}
+            type=raw,value=sha-${{ needs.target.outputs.sha }},enable=${{ github.event_name == 'repository_dispatch' }}
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push
@@ -139,6 +177,9 @@ jobs:
       url: ${{ steps.release.outputs.url }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+          persist-credentials: false
 
       - name: Open GitHub deployment
         id: start
@@ -148,7 +189,7 @@ jobs:
             const deployment = await github.rest.repos.createDeployment({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              ref: context.sha,
+              ref: '${{ needs.target.outputs.sha }}',
               environment: '${{ needs.target.outputs.environment }}',
               auto_merge: false,
               required_contexts: [],
