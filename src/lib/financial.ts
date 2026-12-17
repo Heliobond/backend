@@ -32,7 +32,7 @@ export interface CostBenefitResult {
   tax_incentives: number;
   salvage_value: number;
   net_benefit: number;
-  benefit_cost_ratio: number;
+  benefit_cost_ratio: number | null;
   cash_flows: DiscountedCashFlow[];
 }
 
@@ -46,7 +46,7 @@ export interface PaybackPeriodResult {
 
 export interface NPVResult {
   npv: number;
-  irr: number;
+  irr: number | null;
   profitability_index: number;
   total_present_value_benefits: number;
   total_present_value_costs: number;
@@ -60,14 +60,14 @@ export interface SensitivityPoint {
   multiplier: number;
   npv: number;
   payback_years: number;
-  irr: number;
+  irr: number | null;
 }
 
 export interface SensitivityResult {
   base_case: {
     npv: number;
     payback_years: number;
-    irr: number;
+    irr: number | null;
   };
   sensitivities: SensitivityPoint[];
 }
@@ -76,9 +76,9 @@ export interface ProjectROI {
   project_id: number;
   roi_pct: number;
   npv: number;
-  irr: number;
+  irr: number | null;
   payback_years: number;
-  benefit_cost_ratio: number;
+  benefit_cost_ratio: number | null;
 }
 
 export interface ROIComparisonResult {
@@ -121,6 +121,10 @@ function buildCashFlows(input: FinancialInput): { rows: DiscountedCashFlow[]; ra
     salvage_value,
     tax_incentives,
   } = input;
+
+  if (!Number.isFinite(discount_rate) || discount_rate <= -1) {
+    throw new RangeError("discount_rate must be finite and greater than -1");
+  }
 
   const rows: DiscountedCashFlow[] = [];
   const raw: RawCashFlow[] = [];
@@ -174,7 +178,11 @@ function buildCashFlows(input: FinancialInput): { rows: DiscountedCashFlow[]; ra
   return { rows, raw };
 }
 
-function calculateIRR(cashFlows: number[], guess = 0.1): number {
+function calculateIRR(cashFlows: number[], guess = 0.1): number | null {
+  if (!cashFlows.some((flow) => flow < 0) || !cashFlows.some((flow) => flow > 0)) {
+    return null;
+  }
+
   const maxIterations = 1000;
   const tolerance = 1e-7;
   let rate = guess;
@@ -187,12 +195,14 @@ function calculateIRR(cashFlows: number[], guess = 0.1): number {
       dnpv += (-t * cashFlows[t]) / Math.pow(1 + rate, t + 1);
     }
     if (Math.abs(npv) < tolerance) {
-      return round(rate, 4);
+      const roundedRate = round(rate, 4);
+      return roundedRate === 0 ? 0 : roundedRate;
     }
-    if (dnpv === 0) break;
-    rate = rate - npv / dnpv;
+    if (!Number.isFinite(dnpv) || dnpv === 0) break;
+    rate -= npv / dnpv;
+    if (!Number.isFinite(rate) || rate <= -1) break;
   }
-  return NaN;
+  return null;
 }
 
 export function createDefaultFinancialInput(
@@ -246,9 +256,10 @@ export function calculateCostBenefit(input: FinancialInput): CostBenefitResult {
   const totalOperating = totalMaintenance;
   const totalCost = round(totalInstallation + totalOperating);
   const netBenefit = round(totalRevenue + input.salvage_value + input.tax_incentives - totalCost);
-  const benefitCostRatio = round(
-    (totalRevenue + input.salvage_value + input.tax_incentives) / totalCost,
-  );
+  const benefitCostRatio =
+    totalCost === 0
+      ? null
+      : round((totalRevenue + input.salvage_value + input.tax_incentives) / totalCost);
 
   return {
     total_installation_cost: round(totalInstallation),
@@ -265,7 +276,7 @@ export function calculateCostBenefit(input: FinancialInput): CostBenefitResult {
 }
 
 export function calculatePaybackPeriod(input: FinancialInput): PaybackPeriodResult {
-  const { rows, raw } = buildCashFlows(input);
+  const { raw } = buildCashFlows(input);
 
   const cumulative: { year: number; cumulative_net: number }[] = [];
   let cumNet = 0;
@@ -274,13 +285,13 @@ export function calculatePaybackPeriod(input: FinancialInput): PaybackPeriodResu
     cumulative.push({ year: i, cumulative_net: round(cumNet) });
   }
 
-  let simplePaybackYears = 0;
+  let simplePaybackYears: number | null = null;
   let cum = 0;
   for (let i = 0; i < raw.length; i++) {
     cum += raw[i].netCF;
     if (cum >= 0) {
       const prevCum = cum - raw[i].netCF;
-      simplePaybackYears = raw[i].netCF !== 0 ? i - 1 + Math.abs(prevCum) / raw[i].netCF : i;
+      simplePaybackYears = i === 0 ? 0 : i - 1 + Math.abs(prevCum) / raw[i].netCF;
       break;
     }
   }
@@ -291,18 +302,17 @@ export function calculatePaybackPeriod(input: FinancialInput): PaybackPeriodResu
     discCum += raw[i].dcf;
     if (discCum >= 0) {
       const prevDiscCum = discCum - raw[i].dcf;
-      discountedPaybackYears = raw[i].dcf !== 0 ? i - 1 + Math.abs(prevDiscCum) / raw[i].dcf : i;
+      discountedPaybackYears = i === 0 ? 0 : i - 1 + Math.abs(prevDiscCum) / raw[i].dcf;
       break;
     }
   }
 
-  void rows; // rows exposed via cash_flows in cost-benefit; not needed here
   return {
-    payback_years: round(simplePaybackYears),
-    simple_payback_years: round(simplePaybackYears),
+    payback_years: round(simplePaybackYears ?? 0),
+    simple_payback_years: round(simplePaybackYears ?? 0),
     discounted_payback_years: round(discountedPaybackYears),
     cumulative_cash_flow: cumulative,
-    reaches_payback: simplePaybackYears > 0 && simplePaybackYears < input.project_lifetime_years,
+    reaches_payback: simplePaybackYears !== null,
   };
 }
 
@@ -318,7 +328,7 @@ export function calculateNPV(input: FinancialInput): NPVResult {
 
   return {
     npv,
-    irr: isNaN(irr) ? 0 : round(irr * 100, 2),
+    irr: irr === null ? null : round(irr * 100, 2),
     profitability_index: profitabilityIndex,
     total_present_value_benefits: totalPVBenefits,
     total_present_value_costs: totalPVCosts,
@@ -406,6 +416,7 @@ export function performSensitivityAnalysis(input: FinancialInput): SensitivityRe
       let effectiveMultiplier: number;
       if (variation.kind === "delta") {
         const variedValue = (input[param.key] as number) + variation.value;
+        if (param.key === "discount_rate" && variedValue <= -1) continue;
         variedInput = { ...input, [param.key]: variedValue };
         effectiveMultiplier = variedValue / (input[param.key] as number);
       } else {
@@ -456,7 +467,12 @@ export function compareROI(
 
   const byROI = [...all].sort((a, b) => b.roi_pct - a.roi_pct);
   const byNPV = [...all].sort((a, b) => b.npv - a.npv);
-  const byIRR = [...all].sort((a, b) => b.irr - a.irr);
+  const byIRR = [...all].sort((a, b) => {
+    if (a.irr === b.irr) return 0;
+    if (a.irr === null) return 1;
+    if (b.irr === null) return -1;
+    return b.irr - a.irr;
+  });
   const byPayback = [...all].sort((a, b) => a.payback_years - b.payback_years);
 
   return {

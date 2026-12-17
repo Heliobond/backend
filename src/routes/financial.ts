@@ -15,7 +15,7 @@ const router = Router();
 function parseOptionalFloat(raw: string | undefined, field: string): number | undefined {
   if (raw === undefined) return undefined;
   const n = Number(raw);
-  if (!isFinite(n)) throw badRequest(`${field} must be a number`);
+  if (!Number.isFinite(n)) throw badRequest(`${field} must be a number`);
   return n;
 }
 
@@ -26,6 +26,18 @@ function validatePositive(n: number | undefined, field: string): number | undefi
 
 function validateNonNegative(n: number | undefined, field: string): number | undefined {
   if (n !== undefined && n < 0) throw badRequest(`${field} must not be negative`);
+  return n;
+}
+
+const MAX_PROJECT_LIFETIME_YEARS = 100;
+
+function validateProjectLifetimeYears(n: number | undefined): number | undefined {
+  if (n === undefined) return undefined;
+  if (!Number.isInteger(n) || n < 1 || n > MAX_PROJECT_LIFETIME_YEARS) {
+    throw badRequest(
+      `project_lifetime_years must be an integer between 1 and ${MAX_PROJECT_LIFETIME_YEARS}`,
+    );
+  }
   return n;
 }
 
@@ -62,9 +74,8 @@ function buildFinancialInput(projectId: number, req: Request) {
       "discount_rate",
     ),
     inflation_rate: parseOptionalFloat(req.query.inflation_rate as string, "inflation_rate"),
-    project_lifetime_years: validatePositive(
+    project_lifetime_years: validateProjectLifetimeYears(
       parseOptionalFloat(req.query.project_lifetime_years as string, "project_lifetime_years"),
-      "project_lifetime_years",
     ),
     tax_incentives: parseOptionalFloat(req.query.tax_incentives as string, "tax_incentives"),
     salvage_value: parseOptionalFloat(req.query.salvage_value as string, "salvage_value"),

@@ -77,11 +77,15 @@ describe("SAST Scanning Configuration (Issue #285)", () => {
       expect(workflow.jobs).toHaveProperty("dependency-audit");
     });
 
-    it("CI fails on high or critical vulnerabilities", () => {
+    it("the dependency audit job runs the shared audit script and writes its report", () => {
       const content = fs.readFileSync(auditWorkflowPath, "utf-8");
+      const workflow = yaml.parse(content);
 
-      expect(content).toMatch(/bun audit/);
-      expect(content).toContain("Found $CRITICAL critical vulnerabilities");
+      expect(workflow.jobs["dependency-audit"].steps).toContainEqual(
+        expect.objectContaining({
+          run: "node scripts/dependency-audit.mjs bun-audit-report.json",
+        }),
+      );
     });
   });
 

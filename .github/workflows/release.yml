@@ -52,7 +52,7 @@ jobs:
       - name: Test
         run: bun run test
 
-  # Holds the write token. It installs no project dependencies and runs no
+  # Holds the write token. It installs only isolated release tooling and runs no
   # package.json scripts: the package is private, so nothing is published.
   release:
     name: Release
@@ -76,19 +76,40 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
 
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
       - name: Configure git identity
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
+      - name: Install release tooling
+        if: github.event_name == 'push'
+        run: |
+          mkdir -p "$RUNNER_TEMP/heliobond-release-tools"
+          cp .github/release-tools/package.json "$RUNNER_TEMP/heliobond-release-tools/"
+          npm install --prefix "$RUNNER_TEMP/heliobond-release-tools" --include=dev \
+            --ignore-scripts --package-lock=false --no-audit --no-fund
+
       - name: Release (semantic-release)
         if: github.event_name == 'push'
+        id: automatic
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: >-
-          npx --yes
-          --package semantic-release@25.0.9
-          semantic-release
+        run: |
+          node --input-type=module - "$RUNNER_TEMP/heliobond-release-tools/node_modules/.bin/semantic-release" <<'JS'
+          import { appendFileSync, realpathSync } from "node:fs";
+          import { pathToFileURL } from "node:url";
+
+          const cli = pathToFileURL(realpathSync(process.argv[2]));
+          const { default: release } = await import(new URL("../index.js", cli));
+          const result = await release();
+          if (result?.nextRelease) {
+            appendFileSync(process.env.GITHUB_OUTPUT, `tag=${result.nextRelease.gitTag}\n`);
+          }
+          JS
 
       - name: Bump version (manual)
         if: github.event_name == 'workflow_dispatch'
@@ -164,12 +185,13 @@ jobs:
             --notes-file RELEASE_NOTES.md
 
       - name: Trigger deployment
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || steps.automatic.outputs.tag != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.bump.outputs.version }}
+          AUTOMATIC_TAG: ${{ steps.automatic.outputs.tag }}
+          MANUAL_VERSION: ${{ steps.bump.outputs.version }}
         run: |
-          gh api repos/${{ github.repository }}/dispatches \
+          gh api "repos/$GITHUB_REPOSITORY/dispatches" \
             -f event_type=deploy \
-            -f "client_payload[version]=v${VERSION}" \
-            -f "client_payload[ref]=${{ github.sha }}"
+            -f "client_payload[version]=${AUTOMATIC_TAG:-v$MANUAL_VERSION}" \
+            -f "client_payload[ref]=$GITHUB_SHA"

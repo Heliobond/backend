@@ -227,6 +227,10 @@ function buildConfig() {
     /** Webhook Store */
     WEBHOOK_CLEANUP_INTERVAL_MS: numEnv("WEBHOOK_CLEANUP_INTERVAL_MS", 3_600_000),
     WEBHOOK_STALE_THRESHOLD_MS: numEnv("WEBHOOK_STALE_THRESHOLD_MS", 86_400_000),
+    /** Per-attempt webhook fetch timeout (#864). */
+    WEBHOOK_DELIVERY_TIMEOUT_MS: positiveIntEnv("WEBHOOK_DELIVERY_TIMEOUT_MS", 10_000),
+    /** Max webhook deliveries in flight at once; the rest are queued (#864). */
+    WEBHOOK_MAX_CONCURRENT_DELIVERIES: positiveIntEnv("WEBHOOK_MAX_CONCURRENT_DELIVERIES", 5),
     VAULT_EVENT_INDEXER_MAX_EVENTS: positiveIntEnv("VAULT_EVENT_INDEXER_MAX_EVENTS", 1000),
 
     /** Creator metadata pinning (#999) */

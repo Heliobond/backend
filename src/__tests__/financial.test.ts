@@ -57,6 +57,14 @@ describe("calculateCostBenefit", () => {
     expect(result.cash_flows).toHaveLength(26);
   });
 
+  it("returns a null benefit-cost ratio when total costs are zero", () => {
+    const result = calculateCostBenefit(createDefaultFinancialInput(500, 80, {
+      installation_cost: 0,
+      annual_maintenance_cost: 0,
+    }));
+    expect(result.benefit_cost_ratio).toBeNull();
+  });
+
   it("year 0 cash flow is negative installation cost minus incentives", () => {
     const result = calculateCostBenefit(BASE_INPUT);
     expect(result.cash_flows[0].year).toBe(0);
@@ -85,6 +93,16 @@ describe("calculatePaybackPeriod", () => {
     expect(result.discounted_payback_years).toBeGreaterThanOrEqual(result.simple_payback_years);
   });
 
+  it.each([500_000, 600_000])("reports immediate payback with %i in incentives", (tax_incentives) => {
+    const result = calculatePaybackPeriod({ ...BASE_INPUT, tax_incentives });
+    expect(result).toMatchObject({
+      payback_years: 0,
+      simple_payback_years: 0,
+      discounted_payback_years: 0,
+      reaches_payback: true,
+    });
+  });
+
   it("reaches_payback is false for very high cost projects", () => {
     const expensive = createDefaultFinancialInput(500, 80, {
       installation_cost: 50_000_000,
@@ -101,6 +119,24 @@ describe("calculateNPV", () => {
     expect(result.npv).toBeGreaterThan(0);
     expect(result.irr).toBeGreaterThan(0);
     expect(result.profitability_index).toBeGreaterThan(1);
+  });
+
+  it("distinguishes an undefined IRR from a 0% IRR", () => {
+    const input = createDefaultFinancialInput(500, 80, {
+      installation_cost: 1000,
+      annual_maintenance_cost: 0,
+      annual_energy_output_kwh: 1000,
+      electricity_price_per_kwh: 1,
+      project_lifetime_years: 1,
+      tax_incentives: 0,
+      salvage_value: 0,
+    });
+    expect(calculateNPV(input).irr).toBe(0);
+    expect(calculateNPV({ ...input, annual_energy_output_kwh: 0 }).irr).toBeNull();
+  });
+
+  it.each([-1, -1.1, Infinity, -Infinity, NaN])("rejects invalid discount rate %s", (rate) => {
+    expect(() => calculateNPV({ ...BASE_INPUT, discount_rate: rate })).toThrow(RangeError);
   });
 
   it("NPV is lower with higher discount rate", () => {
@@ -278,6 +314,23 @@ describe("compareROI", () => {
     expect(result.rankings.by_payback).toHaveLength(3);
   });
 
+  it("ranks undefined IRR after a calculated negative IRR", () => {
+    const input = createDefaultFinancialInput(500, 80, {
+      installation_cost: 1000,
+      annual_maintenance_cost: 0,
+      annual_energy_output_kwh: 900,
+      electricity_price_per_kwh: 1,
+      project_lifetime_years: 1,
+      tax_incentives: 0,
+      salvage_value: 0,
+    });
+    const result = compareROI([
+      { project_id: 1, input: { ...input, annual_energy_output_kwh: 0 } },
+      { project_id: 2, input },
+    ]);
+    expect(result.rankings.by_irr.map(({ irr }) => irr)).toEqual([-10, null]);
+  });
+
   it("ranks by ROI descending", () => {
     const result = compareROI([
       {
@@ -384,6 +437,10 @@ describe("financial API routes", () => {
     expect(res.body.error.code).toBe("bad_request");
   });
 
+  it.each(["-1", "-1.01", "Infinity", "NaN"])("returns 400 for discount rate %s", async (rate) => {
+    await request(app).get(`/api/financial/npv/1?discount_rate=${rate}`).expect(400);
+  });
+
   it("accepts optional query parameters to override defaults", async () => {
     const res = await request(app)
       .get("/api/financial/npv/1?installation_cost=800000&discount_rate=0.05")
@@ -409,6 +466,30 @@ describe("financial API routes", () => {
   it("GET /api/financial/roi-comparison — 400 for too many ids", async () => {
     const ids = Array.from({ length: 21 }, (_, i) => i + 1).join(",");
     const res = await request(app).get(`/api/financial/roi-comparison?ids=${ids}`).expect(400);
+    expect(res.body.error.code).toBe("bad_request");
+  });
+
+  it.each(["0", "1000000000", "1.5", "1e8"])(
+    "rejects out-of-range project_lifetime_years %s with 400",
+    async (years) => {
+      const res = await request(app)
+        .get(`/api/financial/npv/1?project_lifetime_years=${years}`)
+        .expect(400);
+      expect(res.body.error.code).toBe("bad_request");
+    },
+  );
+
+  it("accepts maximum project_lifetime_years within bound", async () => {
+    const res = await request(app)
+      .get("/api/financial/npv/1?project_lifetime_years=100")
+      .expect(200);
+    expect(res.body).toHaveProperty("npv");
+  });
+
+  it("sensitivity route enforces project_lifetime_years cap", async () => {
+    const res = await request(app)
+      .get("/api/financial/sensitivity/1?project_lifetime_years=1000000000")
+      .expect(400);
     expect(res.body.error.code).toBe("bad_request");
   });
 });

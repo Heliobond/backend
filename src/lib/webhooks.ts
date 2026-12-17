@@ -1,5 +1,5 @@
 import { createHmac } from "crypto";
-import { withRetry } from "./retry";
+import { isTransientError, withRetry } from "./retry";
 import { logger } from "./logger";
 import { validatePublicUrl } from "./ssrf";
 import { parseContractError, isRecord } from "./contractErrors";
@@ -133,9 +133,24 @@ function sign(payload: string, secret: string): string {
   return "sha256=" + createHmac("sha256", secret).update(payload).digest("hex");
 }
 
+/** Retains the response status and Retry-After header for the retry policy. */
+class WebhookDeliveryError extends Error {
+  readonly status: number;
+  readonly headers: Headers;
+
+  constructor(status: number, headers: Headers) {
+    super(`Webhook delivery failed: HTTP ${status}`);
+    this.name = "WebhookDeliveryError";
+    this.status = status;
+    this.headers = headers;
+  }
+}
+
 async function deliverOnce(url: string, body: string, signature: string): Promise<void> {
   // Re-validate immediately before sending to avoid DNS rebinding attacks after registration.
   await validateWebhookUrl(url);
+  // Bound each attempt so a slow or silent receiver cannot pin a delivery (and
+  // its retry chain) forever. A timeout is a transient error and is retried.
   const response = await fetch(url, {
     method: "POST",
     headers: {
@@ -143,9 +158,13 @@ async function deliverOnce(url: string, body: string, signature: string): Promis
       "X-Heliobond-Signature": signature,
     },
     body,
+    redirect: "manual",
+    signal: AbortSignal.timeout(config.WEBHOOK_DELIVERY_TIMEOUT_MS),
   });
+  // The receiver's body is unused, including on success.
+  await response.body?.cancel().catch(() => {});
   if (!response.ok) {
-    throw new Error(`Webhook delivery failed: HTTP ${response.status}`);
+    throw new WebhookDeliveryError(response.status, response.headers);
   }
 }
 
@@ -170,6 +189,10 @@ async function deliverConfig(wh: WebhookConfig, payload: unknown): Promise<void>
     await withRetry(() => deliverOnce(wh.url, body, signature), {
       maxAttempts: wh.max_retries + 1,
       baseDelayMs: wh.retry_delay_ms,
+      shouldRetry: (err) =>
+        err instanceof WebhookDeliveryError
+          ? err.status === 408 || err.status === 429 || err.status >= 500
+          : isTransientError(err),
     });
 
     // Update last triggered timestamp on successful delivery
@@ -184,8 +207,52 @@ async function deliverConfig(wh: WebhookConfig, payload: unknown): Promise<void>
   }
 }
 
+/*
+ * Delivery concurrency cap. Every delivery (including its retries and
+ * backoff) holds one slot; the rest wait in FIFO order. The cap is shared
+ * across triggerWebhooks() calls so a burst of events cannot fan out into an
+ * unbounded number of in-flight requests.
+ */
+let activeDeliveries = 0;
+const queuedDeliveries: Array<() => void> = [];
+
+function releaseDeliverySlot(): void {
+  activeDeliveries--;
+  const next = queuedDeliveries.shift();
+  if (next) next();
+}
+
+function runWithDeliverySlot(task: () => Promise<void>): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const start = (): void => {
+      activeDeliveries++;
+      void Promise.resolve().then(task).finally(releaseDeliverySlot).then(resolve, reject);
+    };
+    if (activeDeliveries < config.WEBHOOK_MAX_CONCURRENT_DELIVERIES) {
+      start();
+    } else {
+      queuedDeliveries.push(start);
+    }
+  });
+}
+
+/** Current number of in-flight and queued deliveries (for metrics and tests). */
+export function getWebhookDeliveryQueueStats(): { active: number; queued: number } {
+  return { active: activeDeliveries, queued: queuedDeliveries.length };
+}
+
+/**
+ * Deliver `payload` to every registered webhook, at most
+ * `WEBHOOK_MAX_CONCURRENT_DELIVERIES` at a time. Resolves once every delivery
+ * has finished (successfully or after exhausting its retries); never rejects.
+ */
+export async function deliverWebhooks(payload: unknown): Promise<void> {
+  const targets = Array.from(webhooks.values());
+  await Promise.all(
+    targets.map((wh) => runWithDeliverySlot(() => deliverConfig(wh, payload)).catch(() => {})),
+  );
+}
+
 export function triggerWebhooks(payload: unknown): void {
-  for (const wh of webhooks.values()) {
-    deliverConfig(wh, payload).catch(() => {});
-  }
+  void deliverWebhooks(payload);
 }
