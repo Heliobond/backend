@@ -54,52 +54,30 @@ export function validateAnomalyConfig(
   config: Partial<Record<keyof AnomalyConfig, unknown>>,
 ): Partial<AnomalyConfig> {
   const validated: Partial<AnomalyConfig> = {};
+  const limits = {
+    sensitivityZScore: 100,
+    trendWindowSize: MAX_TREND_WINDOW_SIZE,
+    trendDeviationPct: 1000,
+    minBaseline: MAX_TREND_WINDOW_SIZE,
+  };
 
-  if (config.sensitivityZScore !== undefined) {
-    if (
-      typeof config.sensitivityZScore !== "number" ||
-      !Number.isFinite(config.sensitivityZScore) ||
-      config.sensitivityZScore <= 0
-    ) {
-      throw new AnomalyValidationError("sensitivityZScore must be a finite positive number");
-    }
-    validated.sensitivityZScore = config.sensitivityZScore;
-  }
+  for (const key of Object.keys(limits) as (keyof AnomalyConfig)[]) {
+    const value = config[key];
+    if (value === undefined) continue;
 
-  if (config.trendWindowSize !== undefined) {
+    const max = limits[key];
+    const isCount = key === "trendWindowSize" || key === "minBaseline";
     if (
-      typeof config.trendWindowSize !== "number" ||
-      !Number.isFinite(config.trendWindowSize) ||
-      config.trendWindowSize <= 0 ||
-      config.trendWindowSize > MAX_TREND_WINDOW_SIZE
+      typeof value !== "number" ||
+      !Number.isFinite(value) ||
+      value <= 0 ||
+      value > max ||
+      (isCount && !Number.isInteger(value))
     ) {
-      throw new AnomalyValidationError(
-        `trendWindowSize must be a finite positive number not exceeding ${MAX_TREND_WINDOW_SIZE}`,
-      );
+      const kind = isCount ? "integer" : "number";
+      throw new AnomalyValidationError(`${key} must be a positive ${kind} no greater than ${max}`);
     }
-    validated.trendWindowSize = config.trendWindowSize;
-  }
-
-  if (config.trendDeviationPct !== undefined) {
-    if (
-      typeof config.trendDeviationPct !== "number" ||
-      !Number.isFinite(config.trendDeviationPct) ||
-      config.trendDeviationPct <= 0
-    ) {
-      throw new AnomalyValidationError("trendDeviationPct must be a finite positive number");
-    }
-    validated.trendDeviationPct = config.trendDeviationPct;
-  }
-
-  if (config.minBaseline !== undefined) {
-    if (
-      typeof config.minBaseline !== "number" ||
-      !Number.isFinite(config.minBaseline) ||
-      config.minBaseline <= 0
-    ) {
-      throw new AnomalyValidationError("minBaseline must be a finite positive number");
-    }
-    validated.minBaseline = config.minBaseline;
+    validated[key] = value;
   }
 
   return validated;
@@ -111,9 +89,15 @@ let globalConfig: AnomalyConfig = { ...DEFAULT_CONFIG };
 
 export function configureAnomalyDetection(
   config: Partial<Record<keyof AnomalyConfig, unknown>>,
-): void {
+): Partial<AnomalyConfig> {
   const validated = validateAnomalyConfig(config);
-  globalConfig = { ...globalConfig, ...validated };
+  const nextConfig = { ...globalConfig, ...validated };
+  if (nextConfig.minBaseline > nextConfig.trendWindowSize) {
+    throw new AnomalyValidationError("minBaseline must not exceed trendWindowSize");
+  }
+
+  globalConfig = nextConfig;
+  return validated;
 }
 
 export function getAnomalyConfig(): AnomalyConfig {
@@ -150,7 +134,7 @@ function pushHistory(projectId: number, metric: MetricKey, value: number): void 
   const vals = getHistory(projectId, metric);
   vals.push(value);
   if (vals.length > globalConfig.trendWindowSize) {
-    vals.shift();
+    vals.splice(0, vals.length - globalConfig.trendWindowSize);
   }
 }
 

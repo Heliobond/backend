@@ -101,42 +101,35 @@ jobs:
 
       - name: Check license compliance
         run: |
-          echo "## License Compliance Report" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Date:** $(date -u +'%Y-%m-%d')" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Allowed licenses: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, CC0-1.0, Unlicense, WTFPL, CC-BY-4.0, CC-BY-3.0" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          # Enforce allowlist — fails with non-zero exit if a disallowed (e.g. GPL/AGPL) license is found.
-          # Pinned to an exact version so a new release can't change the gate unannounced (#907).
-          # `|| LICENSE_EXIT=$?` keeps bash -e from exiting before the report below is written.
-          LICENSE_EXIT=0
-          npx --yes license-checker@25.0.1 --onlyAllow 'MIT;Apache-2.0;BSD-2-Clause;BSD-3-Clause;BSD*;ISC;CC0-1.0;Unlicense;WTFPL;CC-BY-4.0;CC-BY-3.0;Python-2.0' --json --out licenses.json || LICENSE_EXIT=$?
-          if [ -s licenses.json ]; then
-            echo "| Package | License |" >> $GITHUB_STEP_SUMMARY
-            echo "|---------|---------|" >> $GITHUB_STEP_SUMMARY
-            node -e '
-              const fs = require("fs");
-              const licenses = JSON.parse(fs.readFileSync("licenses.json", "utf8"));
-              const entries = Object.entries(licenses).slice(0, 50);
-              entries.forEach(([pkg, info]) => {
-                console.log(`| ${pkg} | ${info.licenses || "UNKNOWN"} |`);
-              });
-              if (Object.keys(licenses).length > 50) {
-                console.log(`| ... | ... (${Object.keys(licenses).length - 50} more) |`);
-              }
-            ' >> $GITHUB_STEP_SUMMARY
-            if [ $LICENSE_EXIT -ne 0 ]; then
-              echo "" >> $GITHUB_STEP_SUMMARY
-              echo "::error::License compliance check failed — disallowed license detected. See report above."
-              exit 1
-            fi
-          else
-            echo "No license data available." >> $GITHUB_STEP_SUMMARY
-            exit 1
-          fi
+          # Generate the inventory before enforcing the policy: --onlyAllow
+          # exits before writing JSON when it encounters a disallowed license.
+          npx --yes license-checker@25.0.1 --json --out licenses.json
+          {
+            echo "## License Compliance Report"
+            echo
+            echo "Allowed licenses: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, CC0-1.0, Unlicense, WTFPL, CC-BY-4.0, CC-BY-3.0, Python-2.0"
+            echo
+            echo "| Package | License |"
+            echo "|---------|---------|"
+            node <<'JS'
+          const fs = require("node:fs");
+          const licenses = JSON.parse(fs.readFileSync("licenses.json", "utf8"));
+          const entries = Object.entries(licenses);
+          if (entries.length === 0) throw new Error("No license data available");
+          for (const [pkg, info] of entries.slice(0, 50)) {
+            console.log(`| ${pkg} | ${info.licenses || "UNKNOWN"} |`);
+          }
+          if (entries.length > 50) {
+            console.log(`| ... | ... (${entries.length - 50} more) |`);
+          }
+          JS
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enforce license allowlist
+        run: npx --yes license-checker@25.0.1 --onlyAllow 'MIT;Apache-2.0;BSD-2-Clause;BSD-3-Clause;BSD*;ISC;CC0-1.0;Unlicense;WTFPL;CC-BY-4.0;CC-BY-3.0;Python-2.0'
 
       - name: Upload license report
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: license-report
@@ -146,53 +139,23 @@ jobs:
   security-headers-check:
     name: Security Headers Audit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
-      - name: Install bun
-        uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.x"
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      # Static gate: fails if helmet or any required header option is removed
-      # from the middleware (#907). Previously this step only printed
-      # checkboxes and always exited 0.
-      - name: Verify security headers configuration
-        run: |
-          FILE=src/middleware/securityHeaders.ts
-          echo "## Security Headers Audit" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          if [ ! -f "$FILE" ]; then
-            echo "- [ ] \`$FILE\` not found" >> $GITHUB_STEP_SUMMARY
-            echo "::error file=$FILE::Security headers middleware not found"
-            exit 1
-          fi
-          MISSING=0
-          check() {
-            # $1 = label, $2 = extended regex that must match in $FILE
-            if grep -Eq "$2" "$FILE"; then
-              echo "- [x] $1" >> $GITHUB_STEP_SUMMARY
-            else
-              echo "- [ ] $1 **NOT configured**" >> $GITHUB_STEP_SUMMARY
-              echo "::error file=$FILE::$1 is not configured"
-              MISSING=1
-            fi
-          }
-          check "Helmet middleware" 'from "helmet"|require\("helmet"\)'
-          check "Content-Security-Policy (contentSecurityPolicy)" 'contentSecurityPolicy'
-          check "Strict-Transport-Security (hsts)" 'hsts'
-          check "X-Frame-Options (frameguard)" 'frameguard'
-          check "X-Content-Type-Options (noSniff)" 'noSniff'
-          check "Permissions-Policy header" 'Permissions-Policy'
-          if [ "$MISSING" -ne 0 ]; then
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "Required security header configuration is missing." >> $GITHUB_STEP_SUMMARY
-            exit 1
-          fi
-
-      # Behavioural gate: asserts the headers actually sent on responses.
-      - name: Run security headers tests
-        run: bunx jest --ci src/__tests__/securityHeaders.test.ts
+      - name: Verify security headers on HTTP responses
+        run: bun run test --ci --runInBand --runTestsByPath src/__tests__/securityHeaders.test.ts

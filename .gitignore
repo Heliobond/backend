@@ -5,4 +5,6 @@ coverage/
 .env.local
 load-tests/reports/
 .mimocode/
-fix.mdlogs/
+fix.md
+logs/
+/tmp-*
