@@ -92,14 +92,11 @@ Initial version.
 
 ## Template
 
-Copy this into a new `## [Unreleased]` section and drop the categories that do not
-apply. Keep them in this order, and write entries for the person upgrading — what
+Use these categories under Unreleased and drop the categories that do not apply. Keep them in this order, and write entries for the person upgrading — what
 changed and what they need to do about it, rather than which files moved. Link the
 issue or PR at the end of each entry.
 
 ```markdown
-## [Unreleased]
-
 ### Added         <!-- new features -->
 ### Changed       <!-- changes in existing behaviour -->
 ### Deprecated    <!-- soon-to-be-removed features -->
@@ -110,6 +107,3 @@ issue or PR at the end of each entry.
 
 [unreleased]: https://github.com/heliobond/backend/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/heliobond/backend/releases/tag/v1.0.0
-
-
-

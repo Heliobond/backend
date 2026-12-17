@@ -1,11 +1,6 @@
 import { Router, Request, Response, NextFunction } from "express";
-import {
-  configureAnomalyDetection,
-  getAnomalyConfig,
-  clearHistory,
-  AnomalyConfig,
-} from "../lib/anomaly";
-import { parseProjectId } from "../middleware/errors";
+import { configureAnomalyDetection, getAnomalyConfig, clearHistory } from "../lib/anomaly";
+import { badRequest, parseProjectId } from "../middleware/errors";
 import { writeAuditLog } from "../lib/audit-logger";
 import { getCorrelationId } from "../lib/correlation";
 
@@ -25,38 +20,32 @@ const router = Router();
  */
 router.put("/config", (req: Request, res: Response, next: NextFunction) => {
   try {
-  const oldConfig = getAnomalyConfig();
+    const oldConfig = getAnomalyConfig();
 
-  const body = (req.body ?? {}) as Record<string, unknown>;
-  const update: Partial<AnomalyConfig> = {};
-  for (const key of [
-    "sensitivityZScore",
-    "trendWindowSize",
-    "trendDeviationPct",
-    "minBaseline",
-  ] as const) {
-    if (body[key] !== undefined) update[key] = body[key] as number;
-  }
-  configureAnomalyDetection(update);
+    const body: unknown = req.body;
+    if (body === null || typeof body !== "object" || Array.isArray(body)) {
+      throw badRequest("Anomaly configuration must be an object");
+    }
 
-  const newConfig = getAnomalyConfig();
+    const update = configureAnomalyDetection(body);
+    const newConfig = getAnomalyConfig();
 
-  // Record audit entry for config change (Issue #762)
-  writeAuditLog({
-    action: "anomaly_config_update",
-    correlation_id: getCorrelationId(),
-    ip: req.ip ?? null,
-    user_agent: req.headers["user-agent"] ?? null,
-    project_ids: [],
-    success: true,
-    results: {
-      old_config: oldConfig,
-      new_config: newConfig,
-      changes: update,
-    },
-  });
+    // Record audit entry for config change (Issue #762)
+    writeAuditLog({
+      action: "anomaly_config_update",
+      correlation_id: getCorrelationId(),
+      ip: req.ip ?? null,
+      user_agent: req.headers["user-agent"] ?? null,
+      project_ids: [],
+      success: true,
+      results: {
+        old_config: oldConfig,
+        new_config: newConfig,
+        changes: update,
+      },
+    });
 
-  res.json({ ok: true, config: newConfig });
+    res.json({ ok: true, config: newConfig });
   } catch (err) {
     next(err);
   }
