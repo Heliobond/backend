@@ -1,5 +1,5 @@
 import { createHmac } from "crypto";
-import { withRetry } from "./retry";
+import { isTransientError, withRetry } from "./retry";
 import { logger } from "./logger";
 import { validatePublicUrl } from "./ssrf";
 import { parseContractError, isRecord } from "./contractErrors";
@@ -133,13 +133,8 @@ function sign(payload: string, secret: string): string {
   return "sha256=" + createHmac("sha256", secret).update(payload).digest("hex");
 }
 
-/**
- * Non-2xx webhook response. Carries the HTTP `status` (and response headers)
- * so {@link isTransientError} can tell permanent client errors (400, 401, 403,
- * 404, ...) from transient ones (5xx, 429), and so `withRetry` can honour a
- * `Retry-After` header.
- */
-export class WebhookDeliveryError extends Error {
+/** Retains the response status and Retry-After header for the retry policy. */
+class WebhookDeliveryError extends Error {
   readonly status: number;
   readonly headers: Headers;
 
@@ -163,11 +158,12 @@ async function deliverOnce(url: string, body: string, signature: string): Promis
       "X-Heliobond-Signature": signature,
     },
     body,
+    redirect: "manual",
     signal: AbortSignal.timeout(config.WEBHOOK_DELIVERY_TIMEOUT_MS),
   });
+  // The receiver's body is unused, including on success.
+  await response.body?.cancel().catch(() => {});
   if (!response.ok) {
-    // Release the connection; the receiver's error body is not used.
-    await response.body?.cancel().catch(() => {});
     throw new WebhookDeliveryError(response.status, response.headers);
   }
 }
@@ -193,6 +189,10 @@ async function deliverConfig(wh: WebhookConfig, payload: unknown): Promise<void>
     await withRetry(() => deliverOnce(wh.url, body, signature), {
       maxAttempts: wh.max_retries + 1,
       baseDelayMs: wh.retry_delay_ms,
+      shouldRetry: (err) =>
+        err instanceof WebhookDeliveryError
+          ? err.status === 408 || err.status === 429 || err.status >= 500
+          : isTransientError(err),
     });
 
     // Update last triggered timestamp on successful delivery
@@ -226,7 +226,7 @@ function runWithDeliverySlot(task: () => Promise<void>): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const start = (): void => {
       activeDeliveries++;
-      task().then(resolve, reject).finally(releaseDeliverySlot);
+      void Promise.resolve().then(task).finally(releaseDeliverySlot).then(resolve, reject);
     };
     if (activeDeliveries < config.WEBHOOK_MAX_CONCURRENT_DELIVERIES) {
       start();

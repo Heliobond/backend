@@ -22,6 +22,8 @@ export interface RetryConfig {
   label?: string;
   /** Optional AbortSignal to cancel in-flight waits and stop retrying (#1049). */
   signal?: AbortSignal;
+  /** Optional caller-specific classifier. Defaults to isTransientError. */
+  shouldRetry?: (err: unknown) => boolean;
 }
 
 /** Errors thrown when configuration is invalid (#1052). */
@@ -33,7 +35,9 @@ export class RetryConfigError extends Error {
 }
 
 /** Validate RetryConfig fields and throw RetryConfigError if any are invalid (#1052). */
-export function validateRetryConfig(config: Required<Omit<RetryConfig, "signal">> & { signal?: AbortSignal }): void {
+export function validateRetryConfig(
+  config: Required<Omit<RetryConfig, "signal" | "shouldRetry">> & { signal?: AbortSignal },
+): void {
   if (!Number.isInteger(config.maxAttempts) || config.maxAttempts < 1) {
     throw new RetryConfigError(`maxAttempts must be a positive integer, got ${config.maxAttempts}`);
   }
@@ -50,7 +54,7 @@ export function validateRetryConfig(config: Required<Omit<RetryConfig, "signal">
   }
 }
 
-const DEFAULT_CONFIG: Required<Omit<RetryConfig, "signal">> = {
+const DEFAULT_CONFIG: Required<Omit<RetryConfig, "signal" | "shouldRetry">> = {
   maxAttempts: 4,
   baseDelayMs: 200,
   maxDelayMs: 30_000,
@@ -118,7 +122,7 @@ export function isTransientError(err: unknown): boolean {
  * The cap is applied both before and after jitter so jitter can never push
  * the delay above maxDelayMs (#1050).
  */
-export function backoffDelay(attempt: number, config: Required<Omit<RetryConfig, "signal">> & { signal?: AbortSignal }): number {
+export function backoffDelay(attempt: number, config: Required<Pick<RetryConfig, "maxAttempts" | "baseDelayMs" | "maxDelayMs" | "jitter">>): number {
   const exponential = Math.min(config.baseDelayMs * Math.pow(2, attempt), config.maxDelayMs);
   const jitterFactor = 1 - config.jitter + Math.random() * config.jitter * 2;
   // Re-apply the cap after jitter so jitter can never exceed maxDelayMs (#1050).
@@ -190,7 +194,7 @@ export async function withRetry<T>(
   // Validate before consuming any retry budget (#1052).
   validateRetryConfig(cfg);
 
-  const { signal } = cfg;
+  const { signal, shouldRetry = isTransientError } = cfg;
   let lastError: unknown;
 
   for (let attempt = 0; attempt < cfg.maxAttempts; attempt++) {
@@ -210,7 +214,7 @@ export async function withRetry<T>(
     } catch (err) {
       lastError = err;
 
-      if (!isTransientError(err)) {
+      if (!shouldRetry(err)) {
         logger.warn(`[${cfg.label}] permanent error, not retrying`, {
           ...logger.formatError(err),
           attempt: attempt + 1,
