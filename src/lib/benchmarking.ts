@@ -1,6 +1,6 @@
 import { getSolarData, getSatelliteData } from "../routes/iot";
 import { computeScores } from "./scoring";
-import { getHistory, ScoreEntry } from "./history";
+import { getHistory } from "./history";
 
 // ── Industry standard benchmarks ─────────────────────────────────────────────
 
@@ -106,12 +106,12 @@ export interface TrendVsBenchmark {
 
 // ── Helper ───────────────────────────────────────────────────────────────────
 
-function getMetricValue(projectId: number, metric: string): number {
+function getMetricValues(projectId: number): Record<string, number> {
   const solar = getSolarData(projectId);
   const satellite = getSatelliteData(projectId);
   const scores = computeScores({ solar, satellite });
 
-  const metricMap: Record<string, number> = {
+  return {
     credit_quality: scores.credit_quality,
     green_impact: scores.green_impact,
     combined_score: scores.credit_quality + scores.green_impact,
@@ -120,11 +120,16 @@ function getMetricValue(projectId: number, metric: string): number {
     forest_density_pct: satellite.forest_density_pct,
     ndvi_score: satellite.ndvi_score,
   };
-
-  return metricMap[metric];
 }
 
-function getRating(value: number, thresholds: BenchmarkThreshold): "poor" | "fair" | "good" | "excellent" {
+function getMetricValue(projectId: number, metric: string): number {
+  return getMetricValues(projectId)[metric];
+}
+
+function getRating(
+  value: number,
+  thresholds: BenchmarkThreshold,
+): "poor" | "fair" | "good" | "excellent" {
   if (value >= thresholds.excellent) return "excellent";
   if (value >= thresholds.good) return "good";
   if (value >= thresholds.fair) return "fair";
@@ -144,7 +149,9 @@ export function getBenchmarkById(id: string): BenchmarkDefinition | undefined {
   return found;
 }
 
-export function defineCustomBenchmark(def: Omit<BenchmarkDefinition, "id"> & { id?: string }): BenchmarkDefinition {
+export function defineCustomBenchmark(
+  def: Omit<BenchmarkDefinition, "id"> & { id?: string },
+): BenchmarkDefinition {
   const id = def.id ?? def.name.toLowerCase().replace(/\s+/g, "_");
   const benchmark: BenchmarkDefinition = { ...def, id };
   customBenchmarks.set(id, benchmark);
@@ -153,7 +160,10 @@ export function defineCustomBenchmark(def: Omit<BenchmarkDefinition, "id"> & { i
 
 // ── Benchmark evaluation ─────────────────────────────────────────────────────
 
-export function evaluateProjectBenchmark(projectId: number, benchmark: BenchmarkDefinition): ProjectBenchmarkData {
+export function evaluateProjectBenchmark(
+  projectId: number,
+  benchmark: BenchmarkDefinition,
+): ProjectBenchmarkData {
   const value = getMetricValue(projectId, benchmark.metric);
   const rating = getRating(value, benchmark.thresholds);
   const percentile = calculatePercentile(value, benchmark.metric);
@@ -176,9 +186,7 @@ export function evaluateAllBenchmarks(projectId: number): ProjectBenchmarkData[]
 const percentileStore = new Map<string, number[]>();
 const configuredMaxSamples = Number(process.env.BENCHMARK_MAX_SAMPLES);
 const MAX_PERCENTILE_SAMPLES =
-  Number.isInteger(configuredMaxSamples) && configuredMaxSamples > 0
-    ? configuredMaxSamples
-    : 1000;
+  Number.isInteger(configuredMaxSamples) && configuredMaxSamples > 0 ? configuredMaxSamples : 1000;
 
 export function recordSample(metric: string, value: number): void {
   if (!percentileStore.has(metric)) {
@@ -196,11 +204,17 @@ function getSampledValues(metric: string): number[] {
 }
 
 export function calculatePercentile(value: number, metric: string): number {
-  recordSample(metric, value);
   const samples = getSampledValues(metric);
-  const sorted = [...samples].sort((a, b) => a - b);
-  const rank = sorted.filter((sample) => sample < value).length;
-  return Math.round((rank / Math.max(sorted.length - 1, 1)) * 100);
+  if (samples.length === 0) return 0;
+
+  // Percentile rank gives equal samples half weight, including single-sample populations.
+  let below = 0;
+  let equal = 0;
+  for (const sample of samples) {
+    if (sample < value) below++;
+    else if (sample === value) equal++;
+  }
+  return Math.round(((below + equal / 2) / samples.length) * 100);
 }
 
 export function getPercentileRanking(projectId: number, metric: string): PercentileRanking {
@@ -281,8 +295,17 @@ export function trendVsBenchmark(
 
   const rawHistory = getHistory(projectId);
   const history = rawHistory
-    .map((e: ScoreEntry) => ({ timestamp: e.timestamp, value: e[metric as keyof ScoreEntry] as number }))
-    .filter((h) => h.value !== undefined)
+    .flatMap(({ timestamp, credit_quality, green_impact }) => {
+      const scores = {
+        credit_quality,
+        green_impact,
+        combined_score: credit_quality + green_impact,
+      };
+      const value = Object.hasOwn(scores, metric)
+        ? scores[metric as keyof typeof scores]
+        : undefined;
+      return value === undefined ? [] : [{ timestamp, value }];
+    })
     .sort((a, b) => a.timestamp - b.timestamp);
 
   let trendDirection: "improving" | "declining" | "stable" = "stable";
@@ -308,22 +331,9 @@ export function trendVsBenchmark(
 
 export function initBenchmarkSamples(sampleSize = 20): void {
   percentileStore.clear();
-  const metrics = ["credit_quality", "green_impact", "combined_score", "efficiency_pct", "forest_density_pct"];
-  for (const metric of metrics) {
-    const samples: number[] = [];
-    for (let i = 1; i <= sampleSize; i++) {
-      const solar = getSolarData(i);
-      const satellite = getSatelliteData(i);
-      const scores = computeScores({ solar, satellite });
-      const metricMap: Record<string, number> = {
-        credit_quality: scores.credit_quality,
-        green_impact: scores.green_impact,
-        combined_score: scores.credit_quality + scores.green_impact,
-        efficiency_pct: solar.efficiency_pct,
-        forest_density_pct: satellite.forest_density_pct,
-      };
-      samples.push(metricMap[metric]);
+  for (let id = 1; id <= Math.min(sampleSize, MAX_PERCENTILE_SAMPLES); id++) {
+    for (const [metric, value] of Object.entries(getMetricValues(id))) {
+      recordSample(metric, value);
     }
-    percentileStore.set(metric, samples);
   }
 }
