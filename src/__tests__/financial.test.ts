@@ -468,4 +468,28 @@ describe("financial API routes", () => {
     const res = await request(app).get(`/api/financial/roi-comparison?ids=${ids}`).expect(400);
     expect(res.body.error.code).toBe("bad_request");
   });
+
+  it.each(["0", "1000000000", "1.5", "1e8"])(
+    "rejects out-of-range project_lifetime_years %s with 400",
+    async (years) => {
+      const res = await request(app)
+        .get(`/api/financial/npv/1?project_lifetime_years=${years}`)
+        .expect(400);
+      expect(res.body.error.code).toBe("bad_request");
+    },
+  );
+
+  it("accepts maximum project_lifetime_years within bound", async () => {
+    const res = await request(app)
+      .get("/api/financial/npv/1?project_lifetime_years=100")
+      .expect(200);
+    expect(res.body).toHaveProperty("npv");
+  });
+
+  it("sensitivity route enforces project_lifetime_years cap", async () => {
+    const res = await request(app)
+      .get("/api/financial/sensitivity/1?project_lifetime_years=1000000000")
+      .expect(400);
+    expect(res.body.error.code).toBe("bad_request");
+  });
 });
