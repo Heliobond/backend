@@ -15,7 +15,7 @@ const router = Router();
 function parseOptionalFloat(raw: string | undefined, field: string): number | undefined {
   if (raw === undefined) return undefined;
   const n = Number(raw);
-  if (!isFinite(n)) throw badRequest(`${field} must be a number`);
+  if (!Number.isFinite(n)) throw badRequest(`${field} must be a number`);
   return n;
 }
 

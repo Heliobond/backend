@@ -18,6 +18,7 @@ const raw = fs.readFileSync(WORKFLOW_PATH, "utf8");
 type Job = {
   name?: string;
   needs?: string | string[];
+  if?: string;
   outputs?: Record<string, string>;
   environment?: unknown;
   steps?: Array<{ name?: string; uses?: string; run?: string; with?: Record<string, unknown> }>;
@@ -129,6 +130,18 @@ describe("deployment workflow (#226)", () => {
     it("exposes the image digest for the deploy job", () => {
       expect(job("build-and-push").outputs?.digest).toBeDefined();
     });
+  });
+
+  it("requires validation of the deployment commit before building or deploying", () => {
+    expect(stepsOf("test")).toContain("bun run test");
+    expect(job("target").outputs?.sha).toBeDefined();
+    expect(job("test").needs).toBe("target");
+    expect(job("test").steps?.[0].with?.ref).toBe("${{ needs.target.outputs.sha }}");
+    expect(job("build-and-push").steps?.[0].with?.ref).toBe("${{ needs.target.outputs.sha }}");
+    expect(job("build-and-push").needs).toContain("test");
+    expect(job("deploy").needs).toContain("build-and-push");
+    expect(job("build-and-push").if).toBeUndefined();
+    expect(job("deploy").if).toBeUndefined();
   });
 
   describe("deploy job", () => {
