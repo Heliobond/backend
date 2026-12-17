@@ -133,9 +133,29 @@ function sign(payload: string, secret: string): string {
   return "sha256=" + createHmac("sha256", secret).update(payload).digest("hex");
 }
 
+/**
+ * Non-2xx webhook response. Carries the HTTP `status` (and response headers)
+ * so {@link isTransientError} can tell permanent client errors (400, 401, 403,
+ * 404, ...) from transient ones (5xx, 429), and so `withRetry` can honour a
+ * `Retry-After` header.
+ */
+export class WebhookDeliveryError extends Error {
+  readonly status: number;
+  readonly headers: Headers;
+
+  constructor(status: number, headers: Headers) {
+    super(`Webhook delivery failed: HTTP ${status}`);
+    this.name = "WebhookDeliveryError";
+    this.status = status;
+    this.headers = headers;
+  }
+}
+
 async function deliverOnce(url: string, body: string, signature: string): Promise<void> {
   // Re-validate immediately before sending to avoid DNS rebinding attacks after registration.
   await validateWebhookUrl(url);
+  // Bound each attempt so a slow or silent receiver cannot pin a delivery (and
+  // its retry chain) forever. A timeout is a transient error and is retried.
   const response = await fetch(url, {
     method: "POST",
     headers: {
@@ -143,9 +163,12 @@ async function deliverOnce(url: string, body: string, signature: string): Promis
       "X-Heliobond-Signature": signature,
     },
     body,
+    signal: AbortSignal.timeout(config.WEBHOOK_DELIVERY_TIMEOUT_MS),
   });
   if (!response.ok) {
-    throw new Error(`Webhook delivery failed: HTTP ${response.status}`);
+    // Release the connection; the receiver's error body is not used.
+    await response.body?.cancel().catch(() => {});
+    throw new WebhookDeliveryError(response.status, response.headers);
   }
 }
 
@@ -184,8 +207,52 @@ async function deliverConfig(wh: WebhookConfig, payload: unknown): Promise<void>
   }
 }
 
+/*
+ * Delivery concurrency cap. Every delivery (including its retries and
+ * backoff) holds one slot; the rest wait in FIFO order. The cap is shared
+ * across triggerWebhooks() calls so a burst of events cannot fan out into an
+ * unbounded number of in-flight requests.
+ */
+let activeDeliveries = 0;
+const queuedDeliveries: Array<() => void> = [];
+
+function releaseDeliverySlot(): void {
+  activeDeliveries--;
+  const next = queuedDeliveries.shift();
+  if (next) next();
+}
+
+function runWithDeliverySlot(task: () => Promise<void>): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const start = (): void => {
+      activeDeliveries++;
+      task().then(resolve, reject).finally(releaseDeliverySlot);
+    };
+    if (activeDeliveries < config.WEBHOOK_MAX_CONCURRENT_DELIVERIES) {
+      start();
+    } else {
+      queuedDeliveries.push(start);
+    }
+  });
+}
+
+/** Current number of in-flight and queued deliveries (for metrics and tests). */
+export function getWebhookDeliveryQueueStats(): { active: number; queued: number } {
+  return { active: activeDeliveries, queued: queuedDeliveries.length };
+}
+
+/**
+ * Deliver `payload` to every registered webhook, at most
+ * `WEBHOOK_MAX_CONCURRENT_DELIVERIES` at a time. Resolves once every delivery
+ * has finished (successfully or after exhausting its retries); never rejects.
+ */
+export async function deliverWebhooks(payload: unknown): Promise<void> {
+  const targets = Array.from(webhooks.values());
+  await Promise.all(
+    targets.map((wh) => runWithDeliverySlot(() => deliverConfig(wh, payload)).catch(() => {})),
+  );
+}
+
 export function triggerWebhooks(payload: unknown): void {
-  for (const wh of webhooks.values()) {
-    deliverConfig(wh, payload).catch(() => {});
-  }
+  void deliverWebhooks(payload);
 }
