@@ -86,6 +86,13 @@ export class CreatorProviderError extends Error {
   }
 }
 
+function metadataIntegrityError(): CreatorProviderError {
+  return new CreatorProviderError(
+    "metadata_pinning_failed",
+    "retrieved metadata does not match the expected content hash",
+  );
+}
+
 function pinCancelled(): CreatorProviderError {
   return new CreatorProviderError("metadata_pinning_aborted", "metadata pinning was cancelled");
 }
@@ -217,13 +224,18 @@ export function verifyMetadataHash(bytes: Buffer, hash: string): boolean {
 
 // ── Metadata pinning (pluggable provider) ────────────────────────────────────
 
+interface MetadataPin {
+  uri: string;
+  retrievedBytes: Buffer;
+}
+
 export interface MetadataPinner {
   /**
-   * Pin `bytes` and return a content-addressed URI. Must not mutate bytes.
+   * Pin `bytes` and read back the content at the returned URI. Must not mutate bytes.
    * `options.signal` cancels the request (#1001); a pinner that never
    * settles must still respect it.
    */
-  pin(bytes: Buffer, options?: { signal?: AbortSignal }): Promise<{ uri: string }>;
+  pin(bytes: Buffer, options?: { signal?: AbortSignal }): Promise<MetadataPin>;
 }
 
 /**
@@ -236,7 +248,7 @@ export interface MetadataPinner {
  * below for the provider hook.
  */
 class DeterministicMetadataPinner implements MetadataPinner {
-  async pin(bytes: Buffer, options?: { signal?: AbortSignal }): Promise<{ uri: string }> {
+  async pin(bytes: Buffer, options?: { signal?: AbortSignal }): Promise<MetadataPin> {
     // #1001: cancellation still propagates even though this pinner never
     // touches the network, so a cancelled review never commits.
     if (options?.signal?.aborted) {
@@ -249,7 +261,7 @@ class DeterministicMetadataPinner implements MetadataPinner {
         "Metadata pinning is not configured for production: set METADATA_PINNER_URL or configure an HttpMetadataPinner before approving applications",
       );
     }
-    return { uri: `ipfs://${sha256Hex(bytes)}` };
+    return { uri: `ipfs://${sha256Hex(bytes)}`, retrievedBytes: Buffer.from(bytes) };
   }
 }
 
@@ -280,7 +292,7 @@ export class HttpMetadataPinner implements MetadataPinner {
     this.headers = { ...headers };
   }
 
-  async pin(bytes: Buffer, options?: { signal?: AbortSignal }): Promise<{ uri: string }> {
+  async pin(bytes: Buffer, options?: { signal?: AbortSignal }): Promise<MetadataPin> {
     const signal = options?.signal;
     if (signal?.aborted) throw pinCancelled();
     const controller = new AbortController();
@@ -316,7 +328,33 @@ export class HttpMetadataPinner implements MetadataPinner {
               "metadata pinning response did not include a uri",
             );
           }
-          return { uri: validateMetadataUri(body.uri) };
+          const uri = validateMetadataUri(body.uri);
+          const readUrl = new URL(this.endpoint);
+          readUrl.searchParams.set("uri", uri);
+          const retrieved = await this.transport(readUrl, {
+            method: "GET",
+            headers: this.headers,
+            redirect: "error",
+            signal: controller.signal,
+          });
+          if (!retrieved.ok || !retrieved.body) {
+            throw new CreatorProviderError(
+              "metadata_pinning_failed",
+              `metadata read-back failed: HTTP ${retrieved.status}`,
+            );
+          }
+
+          // A matching response cannot exceed the original payload size.
+          const retrievedBytes = Buffer.alloc(bytes.length);
+          let offset = 0;
+          for await (const chunk of retrieved.body) {
+            if (chunk.byteLength > retrievedBytes.length - offset) {
+              throw metadataIntegrityError();
+            }
+            retrievedBytes.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+          return { uri, retrievedBytes: retrievedBytes.subarray(0, offset) };
         },
         controller.signal,
         () => controller.signal.reason as CreatorProviderError,
@@ -728,7 +766,7 @@ export async function reviewApplication(
   let pinned: { hash: string; uri: string } | null = null;
   if (next === "approved") {
     const { bytes, hash } = computeMetadataHash(application.metadata);
-    const { uri } = await waitForPin(
+    const { uri, retrievedBytes } = await waitForPin(
       () => activePinner.pin(bytes, { signal: options?.signal }),
       options?.signal,
     );
@@ -737,8 +775,9 @@ export async function reviewApplication(
     // pluggable pinner returning a malformed, unsupported or oversized URI
     // leaves the application in_review instead of storing it as approved.
     const validatedUri = validateMetadataUri(uri);
-    // The hash is always recomputed from the bytes we hand to the pinner, so
-    // `verify_metadata_hash(bytes, hash)` holds for the exact pinned payload.
+    if (!Buffer.isBuffer(retrievedBytes) || !verifyMetadataHash(retrievedBytes, hash)) {
+      throw metadataIntegrityError();
+    }
     pinned = { hash, uri: validatedUri };
   }
 

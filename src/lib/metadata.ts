@@ -58,13 +58,23 @@ function validateLocation(raw: unknown): GeoLocation {
   }
   const result: GeoLocation = { label: loc.label.trim() };
   if (loc.latitude !== undefined) {
-    if (typeof loc.latitude !== "number" || loc.latitude < -90 || loc.latitude > 90) {
+    if (
+      typeof loc.latitude !== "number" ||
+      !Number.isFinite(loc.latitude) ||
+      loc.latitude < -90 ||
+      loc.latitude > 90
+    ) {
       throw new MetadataValidationError("location.latitude must be a number between -90 and 90");
     }
     result.latitude = loc.latitude;
   }
   if (loc.longitude !== undefined) {
-    if (typeof loc.longitude !== "number" || loc.longitude < -180 || loc.longitude > 180) {
+    if (
+      typeof loc.longitude !== "number" ||
+      !Number.isFinite(loc.longitude) ||
+      loc.longitude < -180 ||
+      loc.longitude > 180
+    ) {
       throw new MetadataValidationError("location.longitude must be a number between -180 and 180");
     }
     result.longitude = loc.longitude;
@@ -79,12 +89,17 @@ function validateCustom(raw: unknown): Record<string, string | number | boolean>
   }
   const entries = Object.entries(raw);
   if (entries.length > MAX_CUSTOM_FIELDS) {
-    throw new MetadataValidationError(`custom must contain no more than ${MAX_CUSTOM_FIELDS} fields`);
+    throw new MetadataValidationError(
+      `custom must contain no more than ${MAX_CUSTOM_FIELDS} fields`,
+    );
   }
   const out: Record<string, string | number | boolean> = {};
   for (const [key, value] of entries) {
     if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
       throw new MetadataValidationError(`custom.${key} must be a string, number or boolean`);
+    }
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      throw new MetadataValidationError(`custom.${key} must be a finite number`);
     }
     out[key] = value;
   }
@@ -97,19 +112,27 @@ function validateCustom(raw: unknown): Record<string, string | number | boolean>
 }
 
 /** Validate a full metadata payload, returning a normalised object. */
-export function validateMetadata(input: MetadataInput): Omit<ProjectMetadata, "project_id" | "updated_at"> {
+export function validateMetadata(
+  input: MetadataInput,
+): Omit<ProjectMetadata, "project_id" | "updated_at"> {
   const { name, description, location, installation_date, custom } = input;
 
   if (typeof name !== "string" || name.trim().length === 0) {
     throw new MetadataValidationError("name must be a non-empty string");
   }
   if (name.trim().length > MAX_METADATA_NAME_LENGTH) {
-    throw new MetadataValidationError(`name must be no longer than ${MAX_METADATA_NAME_LENGTH} characters`);
+    throw new MetadataValidationError(
+      `name must be no longer than ${MAX_METADATA_NAME_LENGTH} characters`,
+    );
   }
   if (typeof description !== "string") {
     throw new MetadataValidationError("description must be a string");
   }
-  if (typeof installation_date !== "string" || !ISO_DATE.test(installation_date) || Number.isNaN(Date.parse(installation_date))) {
+  if (
+    typeof installation_date !== "string" ||
+    !ISO_DATE.test(installation_date) ||
+    Number.isNaN(Date.parse(installation_date))
+  ) {
     throw new MetadataValidationError("installation_date must be a valid ISO date (YYYY-MM-DD)");
   }
 
@@ -124,7 +147,11 @@ export function validateMetadata(input: MetadataInput): Omit<ProjectMetadata, "p
 
 export function setMetadata(projectId: number, input: MetadataInput): ProjectMetadata {
   const validated = validateMetadata(input);
-  const meta: ProjectMetadata = { project_id: projectId, ...validated, updated_at: new Date().toISOString() };
+  const meta: ProjectMetadata = {
+    project_id: projectId,
+    ...validated,
+    updated_at: new Date().toISOString(),
+  };
   store.set(projectId, meta);
   return meta;
 }
@@ -134,12 +161,8 @@ export function updateMetadata(projectId: number, patch: MetadataInput): Project
   if (!existing) {
     throw new MetadataValidationError("no metadata exists for this project");
   }
-  // Custom fields merge field-by-field; patched keys win. setMetadata
-  // re-validates the merged result, so a bad custom value still 400s.
-  const mergedCustom =
-    patch.custom !== undefined && typeof patch.custom === "object" && patch.custom !== null
-      ? { ...existing.custom, ...(patch.custom as Record<string, unknown>) }
-      : existing.custom;
+  // Validate the incoming object before spreading it, then check the merged limits.
+  const mergedCustom = { ...existing.custom, ...validateCustom(patch.custom) };
 
   const merged: MetadataInput = {
     name: patch.name ?? existing.name,
