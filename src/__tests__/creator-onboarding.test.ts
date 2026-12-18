@@ -762,13 +762,10 @@ describe("creator onboarding pipeline (#771)", () => {
     });
 
     it("wires and uses a configured production endpoint when approving metadata", async () => {
-      const mockTransport = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>(
-        async () =>
-          new Response(JSON.stringify({ uri: "ipfs://bafyproductionpinnedcid" }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          }),
-      );
+      const mockTransport = jest
+        .fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>()
+        .mockResolvedValueOnce(Response.json({ uri: "ipfs://bafyproductionpinnedcid" }))
+        .mockResolvedValueOnce(new Response(computeMetadataHash(validMetadata).canonical));
 
       configureMetadataPinnerFromEnv(
         {
@@ -784,11 +781,14 @@ describe("creator onboarding pipeline (#771)", () => {
       const approved = await approve(app, created.id);
 
       expect(approved.body.metadata_uri).toBe("ipfs://bafyproductionpinnedcid");
-      expect(mockTransport).toHaveBeenCalledTimes(1);
+      expect(mockTransport).toHaveBeenCalledTimes(2);
       expect(mockTransport.mock.calls[0][0]).toBe("https://pin.heliobond.example/v1/pin");
       expect(mockTransport.mock.calls[0][1]?.headers).toEqual({
         Authorization: "Bearer prod-pin-token",
         "Content-Type": "application/octet-stream",
+      });
+      expect(mockTransport.mock.calls[1][1]?.headers).toEqual({
+        Authorization: "Bearer prod-pin-token",
       });
     });
 
