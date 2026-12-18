@@ -1741,6 +1741,80 @@
       }
     },
     "/creators/applications": {
+      "get": {
+        "summary": "List applications owned by the authenticated wallet",
+        "tags": [
+          "Creators"
+        ],
+        "security": [
+          {
+            "WalletAddress": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Wallet-owned applications and pagination metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "applications",
+                    "total",
+                    "offset",
+                    "limit",
+                    "hasMore"
+                  ],
+                  "properties": {
+                    "applications": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/CreatorApplication"
+                      }
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "offset": {
+                      "type": "integer"
+                    },
+                    "limit": {
+                      "type": "integer"
+                    },
+                    "hasMore": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Wallet authentication required"
+          }
+        }
+      },
       "post": {
         "summary": "Submit a creator application",
         "tags": [
