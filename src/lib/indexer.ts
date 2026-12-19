@@ -347,15 +347,17 @@ function extractWhitelistEvent(tx: unknown): IndexedWhitelistEvent | null {
   return null;
 }
 
-/** Persisted event row from the vault_events table. */
+/** Persisted event row from the vault_events table.
+ * `usdc` and `shares` are decimal strings to preserve i128 precision across
+ * the JavaScript number boundary (> Number.MAX_SAFE_INTEGER). */
 export interface PersistedVaultEvent {
   ledger: number;
   tx_hash: string;
   event_index: number;
   type: string;
   address: string;
-  usdc: number;
-  shares: number;
+  usdc: string;
+  shares: string;
   ts: number;
 }
 
@@ -368,8 +370,10 @@ export interface PendingWithdrawal {
   ledger: number;
   tx_hash: string;
   address: string;
-  usdc: number;
-  shares: number;
+  /** Decimal string to preserve i128 precision. */
+  usdc: string;
+  /** Decimal string to preserve i128 precision. */
+  shares: string;
   ts: number;
 }
 
@@ -687,8 +691,8 @@ export class EventIndexer {
       event_index: Number(r.event_index),
       type: String(r.type),
       address: String(r.address),
-      usdc: Number(r.usdc),
-      shares: Number(r.shares),
+      usdc: String(r.usdc),
+      shares: String(r.shares),
       ts: Number(r.ts),
     }));
     const hasMore = rows.length > limit;
@@ -756,8 +760,8 @@ export class EventIndexer {
       ledger: Number(r.ledger),
       tx_hash: String(r.tx_hash),
       address: String(r.address),
-      usdc: Number(r.usdc),
-      shares: Number(r.shares),
+      usdc: String(r.usdc),
+      shares: String(r.shares),
       ts: Number(r.ts),
       event_index: Number(r.event_index),
     }));
