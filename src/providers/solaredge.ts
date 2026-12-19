@@ -33,7 +33,17 @@ export class SolarEdgeProvider implements SolarDataProvider {
       this.fetchSiteDetails(siteId, apiKey),
     ]);
 
-    const rawPayload = { powerData, siteDetails, fetched_at: Date.now() };
+    const fetched_at = Date.now();
+    const rawPayload = { powerData, siteDetails, fetched_at };
+
+    // Issue #1020: Reject incomplete responses — missing or non-numeric required fields
+    // produce an unavailable reading rather than synthesizing a zero.
+    if (powerData.power === undefined || powerData.power === null || typeof powerData.power !== "number") {
+      throw new Error("SolarEdge response missing required currentPower field");
+    }
+    if (!siteDetails.peakPower || typeof siteDetails.peakPower !== "number") {
+      throw new Error("SolarEdge response missing required peakPower field");
+    }
 
     // Extract metrics
     const power_output_kw = powerData.unit === "kW" ? powerData.power : powerData.power / 1000;
@@ -42,14 +52,23 @@ export class SolarEdgeProvider implements SolarDataProvider {
     const efficiency_pct =
       max_power_kw > 0 ? Math.min(100, (power_output_kw / max_power_kw) * 100) : 0;
 
+    // Issue #1021: Capture provider observation time when present.
+    // `observed_at` is the measurement timestamp from the provider;
+    // `fetched_at` remains our retrieval time. When absent, fall back to fetched_at
+    // so callers can detect staleness by comparing the two.
+    const observed_at = siteDetails.lastUpdateTime
+      ? new Date(siteDetails.lastUpdateTime).getTime()
+      : fetched_at;
+
     return {
       power_output_kw: Math.round(power_output_kw * 100) / 100,
       efficiency_pct: Math.round(efficiency_pct * 100) / 100,
       max_power_kw: Math.round(max_power_kw * 100) / 100,
-      timestamp: Date.now(),
+      timestamp: observed_at,
       provenance: {
         source: this.name,
-        fetched_at: Date.now(),
+        fetched_at,
+        observed_at,
         payload_hash: createHash("sha256").update(JSON.stringify(rawPayload)).digest("hex"),
         external_ref: siteId,
       },
@@ -81,8 +100,11 @@ export class SolarEdgeProvider implements SolarDataProvider {
       throw new Error(`Unsupported SolarEdge current power flow unit: ${unit}`);
     }
 
+    // Issue #1020: Return undefined when the field is absent so the caller can
+    // reject it, while preserving an explicit 0 (e.g. a night-time reading).
+    const rawPower = data.siteCurrentPowerFlow?.PV?.currentPower;
     return {
-      power: data.siteCurrentPowerFlow?.PV?.currentPower ?? 0,
+      power: rawPower as number | undefined,
       unit,
     };
   }
@@ -100,7 +122,7 @@ export class SolarEdgeProvider implements SolarDataProvider {
     }
 
     const data = (await response.json()) as {
-      details?: { peakPower?: number; installationDate?: string };
+      details?: { peakPower?: number; installationDate?: string; lastUpdateTime?: string };
     };
     logger.debug("[solaredge] Fetched site details", {
       siteId,
@@ -108,9 +130,10 @@ export class SolarEdgeProvider implements SolarDataProvider {
     });
 
     return {
-      peakPower: data.details?.peakPower ?? 0,
+      peakPower: data.details?.peakPower,
       peakPowerUnit: "kWp",
       installationDate: data.details?.installationDate,
+      lastUpdateTime: data.details?.lastUpdateTime,
     };
   }
 
