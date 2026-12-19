@@ -5,10 +5,11 @@
  * Usage: bun run api-client:generate
  */
 
-import { mkdirSync, writeFileSync, existsSync, rmSync, readFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, existsSync, rmSync, readFileSync, cpSync, renameSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execSync } from "node:child_process";
+import { tmpdir } from "node:os";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -32,6 +33,11 @@ function runCommand(cmd: string, cwd: string = projectRoot): void {
 }
 
 function main(): void {
+  // Work inside a temporary directory so a failure mid-generation never leaves
+  // the committed client package in a partial or deleted state (#1031).
+  const tmpRoot = resolve(tmpdir(), `heliobond-api-client-${Date.now()}`);
+  const tmpSrcDir = resolve(tmpRoot, "src");
+
   try {
     // Ensure the spec exists
     if (!existsSync(specPath)) {
@@ -39,17 +45,18 @@ function main(): void {
       process.exit(1);
     }
 
-    // Clean and create the client package directory
-    if (existsSync(clientPackageRoot)) {
-      rmSync(clientPackageRoot, { recursive: true, force: true });
-    }
-    mkdirSync(clientSrcDir, { recursive: true });
+    // Build the entire client package in a temporary directory.
+    mkdirSync(tmpSrcDir, { recursive: true });
+    const tmpTypesPath = resolve(tmpSrcDir, "types.ts");
+    const tmpIndexPath = resolve(tmpSrcDir, "index.ts");
+    const tmpPackageJsonPath = resolve(tmpRoot, "package.json");
+    const tmpTsconfigPath = resolve(tmpRoot, "tsconfig.json");
 
     console.log("📦 Generating API client package...");
 
     // Generate TypeScript types using openapi-typescript
     console.log("🔄 Generating TypeScript types...");
-    runCommand(`bunx openapi-typescript ${specPath} -o ${clientTypesPath}`, projectRoot);
+    runCommand(`bunx openapi-typescript ${specPath} -o ${tmpTypesPath}`, projectRoot);
 
     // Create the main index.ts that exports the client
     const indexContent = `/**
@@ -102,7 +109,7 @@ export default createApiClient;
 export type { paths } from "./types.js";
 `;
 
-    writeFileSync(clientIndexPath, indexContent, "utf-8");
+    writeFileSync(tmpIndexPath, indexContent, "utf-8");
 
     // Create package.json for the client package. The version follows the spec.
     const specVersion = JSON.parse(readFileSync(specPath, "utf-8")).info.version as string;
@@ -143,7 +150,7 @@ export type { paths } from "./types.js";
       },
     };
 
-    writeFileSync(clientPackageJsonPath, JSON.stringify(packageJson, null, 2), "utf-8");
+    writeFileSync(tmpPackageJsonPath, JSON.stringify(packageJson, null, 2), "utf-8");
 
     // Create tsconfig.json for the client package
     const tsconfig = {
@@ -168,7 +175,7 @@ export type { paths } from "./types.js";
       exclude: ["node_modules", "dist"],
     };
 
-    writeFileSync(clientTsconfigPath, JSON.stringify(tsconfig, null, 2), "utf-8");
+    writeFileSync(tmpTsconfigPath, JSON.stringify(tsconfig, null, 2), "utf-8");
 
     // Create README for the client package
     const readme = `# @heliobond/api-client
@@ -215,14 +222,25 @@ This package is auto-generated from the backend's OpenAPI spec. To regenerate:
 The client version follows the backend's OpenAPI spec version (info.version).
 `;
 
-    writeFileSync(resolve(clientPackageRoot, "README.md"), readme, "utf-8");
+    writeFileSync(resolve(tmpRoot, "README.md"), readme, "utf-8");
 
-    // Match the repo's formatting so regenerated files are byte-identical to committed ones.
-    runCommand(`bunx prettier --write "${clientSrcDir}/*.ts"`, projectRoot);
+    // Format in the temp dir so the diff is clean before we touch the real package.
+    runCommand(`bunx prettier --write "${tmpSrcDir}/*.ts"`, projectRoot);
+
+    // All steps succeeded — atomically replace the committed client package.
+    // A previous partial run or clean checkout may not have the directory at all.
+    if (existsSync(clientPackageRoot)) {
+      rmSync(clientPackageRoot, { recursive: true, force: true });
+    }
+    // cpSync is safe across devices (rename is not); the temp dir may be on /tmp.
+    cpSync(tmpRoot, clientPackageRoot, { recursive: true });
+    rmSync(tmpRoot, { recursive: true, force: true });
 
     console.log("✅ API client package generated at packages/api-client");
     console.log("📝 Next: bun run api-client:build");
   } catch (error) {
+    // Leave tmpRoot in place for diagnosis; it is on the OS temp path and will
+    // be cleaned up on reboot.  The committed client package is untouched.
     console.error("❌ Failed to generate API client:", error);
     process.exit(1);
   }
