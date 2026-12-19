@@ -202,12 +202,15 @@ export function updateMetadata(projectId: number, patch: MetadataInput): Project
   // Validate the incoming custom fields
   const incomingCustom = validateCustom(patch.custom);
   
-  // Start with existing custom fields
-  const mergedCustom = { ...existing.custom };
+  // Build merged custom fields: start with existing, exclude deleted keys, add new ones
+  const keysToDeleteSet = new Set(keysToDelete);
+  const mergedCustom: Record<string, string | number | boolean> = {};
   
-  // Apply deletions
-  for (const key of keysToDelete) {
-    delete mergedCustom[key];
+  // Copy existing fields that are not marked for deletion
+  for (const [key, value] of Object.entries(existing.custom)) {
+    if (!keysToDeleteSet.has(key)) {
+      mergedCustom[key] = value;
+    }
   }
   
   // Apply additions/updates
