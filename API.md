@@ -1895,3 +1895,8 @@ Transactions returned by the backend contain raw smart contract calls with `BASE
 
 For full client examples and documentation, see [`docs/CREATOR_ONBOARDING.md`](docs/CREATOR_ONBOARDING.md) and [`src/examples/creatorOnboardingClient.ts`](src/examples/creatorOnboardingClient.ts).
 
+
+
+### Indexed activity amounts
+
+In investor activity and pending withdrawals, `usdc` and `shares` are decimal strings. Clients upgrading from numeric responses should accept both representations during rollout and keep the strings exact for display and arithmetic.
