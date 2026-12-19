@@ -458,3 +458,42 @@ describe("gRPC Service Integration", () => {
     const duplicateServer = startGrpcServer(PORT, handleBindError);
   });
 });
+
+describe("gRPC transport credentials", () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([
+    { GRPC_TLS_CERT: "cert" },
+    { GRPC_TLS_KEY: "key" },
+    { GRPC_TLS_CA: "ca" },
+  ])("fails startup for incomplete TLS configuration %o", (settings) => {
+    const env = { ...process.env };
+    delete env.GRPC_TLS_CERT;
+    delete env.GRPC_TLS_KEY;
+    delete env.GRPC_TLS_CA;
+    jest.replaceProperty(process, "env", { ...env, ...settings });
+
+    expect(() => startGrpcServer(0)).toThrow("requires both GRPC_TLS_CERT and GRPC_TLS_KEY");
+  });
+
+  it.each(["", "ca"])("passes the configured certificates and client authentication mode to gRPC (%s)", (ca) => {
+    jest.replaceProperty(process, "env", {
+      ...process.env,
+      GRPC_TLS_CERT: "cert",
+      GRPC_TLS_KEY: "key",
+      GRPC_TLS_CA: ca,
+    });
+    const credentials = grpc.ServerCredentials.createInsecure();
+    const createSsl = jest.spyOn(grpc.ServerCredentials, "createSsl").mockReturnValue(credentials);
+    const bind = jest.spyOn(grpc.Server.prototype, "bindAsync").mockImplementation(() => {});
+
+    startGrpcServer(0);
+
+    expect(createSsl).toHaveBeenCalledWith(
+      ca ? Buffer.from(ca) : null,
+      [{ cert_chain: Buffer.from("cert"), private_key: Buffer.from("key") }],
+      Boolean(ca),
+    );
+    expect(bind).toHaveBeenCalledWith("0.0.0.0:0", credentials, expect.any(Function));
+  });
+});

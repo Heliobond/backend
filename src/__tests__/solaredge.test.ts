@@ -136,3 +136,26 @@ it("uses fresh configured SolarEdge observations in ledger scoring", async () =>
   });
   expect(submit).toHaveBeenCalledTimes(1);
 });
+
+it("aborts every outstanding SolarEdge request when a required response fails validation", async () => {
+  const aborted: string[] = [];
+  jest.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/currentPowerFlow.json")) {
+      return Response.json({ siteCurrentPowerFlow: { unit: "kW", PV: {} } });
+    }
+    return new Promise<Response>((_resolve, reject) => {
+      options?.signal?.addEventListener(
+        "abort",
+        () => {
+          aborted.push(path);
+          reject(options.signal?.reason);
+        },
+        { once: true },
+      );
+    });
+  });
+
+  await expect(new SolarEdgeProvider().fetch(1, credentials)).rejects.toThrow("currentPower");
+  expect(aborted).toEqual(["/site/0/details.json", "/site/0/overview"]);
+});

@@ -324,10 +324,42 @@ function chatProjectScores(call: grpc.ServerDuplexStream<any, any>) {
   });
 }
 
+/**
+ * Resolve gRPC server credentials from environment variables.
+ *
+ * When GRPC_TLS_CERT and GRPC_TLS_KEY are set the server starts with TLS.
+ * When GRPC_TLS_CA is also set mutual TLS (mTLS) is enabled.
+ * Otherwise the server runs in plaintext mode and logs a deliberate warning.
+ * Certificate key material is never logged.
+ */
+function resolveGrpcCredentials(): grpc.ServerCredentials {
+  const certPem = process.env.GRPC_TLS_CERT?.trim();
+  const keyPem = process.env.GRPC_TLS_KEY?.trim();
+  const caPem = process.env.GRPC_TLS_CA?.trim();
+
+  if (certPem || keyPem || caPem) {
+    if (!certPem || !keyPem) {
+      throw new Error("gRPC TLS requires both GRPC_TLS_CERT and GRPC_TLS_KEY");
+    }
+    const keyCertPairs = [{ cert_chain: Buffer.from(certPem), private_key: Buffer.from(keyPem) }];
+    const rootCerts = caPem ? Buffer.from(caPem) : null;
+    const checkClientCert = Boolean(caPem);
+    logger.info(`[gRPC] TLS enabled${checkClientCert ? " (mTLS)" : ""}`);
+    return grpc.ServerCredentials.createSsl(rootCerts, keyCertPairs, checkClientCert);
+  }
+
+  // Explicit plaintext mode — trusted-proxy deployments terminate TLS externally.
+  logger.warn(
+    "[gRPC] Running in plaintext (insecure) mode. Set GRPC_TLS_CERT and GRPC_TLS_KEY to enable TLS.",
+  );
+  return grpc.ServerCredentials.createInsecure();
+}
+
 export function startGrpcServer(
   port: number = 50051,
   handleBindError: (err: NodeJS.ErrnoException, port: number | string) => void = handleListenError,
 ): grpc.Server {
+  const credentials = resolveGrpcCredentials();
   const server = new grpc.Server({
     "grpc.keepalive_time_ms": 120000,
     "grpc.keepalive_timeout_ms": 20000,
@@ -341,7 +373,7 @@ export function startGrpcServer(
     ChatProjectScores: chatProjectScores,
   });
 
-  server.bindAsync(`0.0.0.0:${port}`, grpc.ServerCredentials.createInsecure(), (err, boundPort) => {
+  server.bindAsync(`0.0.0.0:${port}`, credentials, (err, boundPort) => {
     if (err) {
       handleBindError(err as NodeJS.ErrnoException, port);
       return;

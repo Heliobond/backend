@@ -57,22 +57,21 @@ export class SolarEdgeProvider implements SolarDataProvider {
     const siteId = credentials.metadata.site_id as string;
     const apiKey = credentials.api_key;
 
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]);
     const [powerData, siteDetails, lastUpdateTime] = await Promise.all([
-      this.fetchCurrentPower(siteId, apiKey),
-      this.fetchSiteDetails(siteId, apiKey),
-      this.fetchObservationTime(siteId, apiKey).catch(() => undefined),
-    ]);
+      this.fetchCurrentPower(siteId, apiKey, signal),
+      this.fetchSiteDetails(siteId, apiKey, signal),
+      this.fetchObservationTime(siteId, apiKey, signal).catch(() => undefined),
+    ]).catch((error: unknown) => {
+      controller.abort();
+      throw error;
+    });
 
     const fetched_at = Date.now();
     const rawPayload = { powerData, siteDetails, lastUpdateTime, fetched_at };
     const { power, unit } = powerData;
     const { peakPower } = siteDetails;
-    if (typeof power !== "number" || !Number.isFinite(power) || power < 0) {
-      throw new Error("SolarEdge currentPower must be a finite non-negative number");
-    }
-    if (typeof peakPower !== "number" || !Number.isFinite(peakPower) || peakPower <= 0) {
-      throw new Error("SolarEdge peakPower must be a finite positive number");
-    }
 
     const power_output_kw = unit === "kW" ? power : power / 1000;
     // Site Details reports installed peak capacity in kWp.
@@ -95,12 +94,12 @@ export class SolarEdgeProvider implements SolarDataProvider {
     };
   }
 
-  private async fetchCurrentPower(siteId: string, apiKey: string) {
+  private async fetchCurrentPower(siteId: string, apiKey: string, signal: AbortSignal) {
     const url = `${this.baseUrl}/site/${siteId}/currentPowerFlow.json?api_key=${apiKey}`;
 
     const response = await fetch(url, {
       headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(10000),
+      signal,
     });
 
     if (!response.ok) {
@@ -123,18 +122,21 @@ export class SolarEdgeProvider implements SolarDataProvider {
     // Issue #1020: Return undefined when the field is absent so the caller can
     // reject it, while preserving an explicit 0 (e.g. a night-time reading).
     const rawPower = data.siteCurrentPowerFlow?.PV?.currentPower;
+    if (typeof rawPower !== "number" || !Number.isFinite(rawPower) || rawPower < 0) {
+      throw new Error("SolarEdge currentPower must be a finite non-negative number");
+    }
     return {
       power: rawPower,
       unit,
     };
   }
 
-  private async fetchSiteDetails(siteId: string, apiKey: string) {
+  private async fetchSiteDetails(siteId: string, apiKey: string, signal: AbortSignal) {
     const url = `${this.baseUrl}/site/${siteId}/details.json?api_key=${apiKey}`;
 
     const response = await fetch(url, {
       headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(10000),
+      signal,
     });
 
     if (!response.ok) {
@@ -149,18 +151,26 @@ export class SolarEdgeProvider implements SolarDataProvider {
       peakPower: data.details?.peakPower,
     });
 
+    const peakPower = data.details?.peakPower;
+    if (typeof peakPower !== "number" || !Number.isFinite(peakPower) || peakPower <= 0) {
+      throw new Error("SolarEdge peakPower must be a finite positive number");
+    }
     return {
-      peakPower: data.details?.peakPower,
+      peakPower,
       peakPowerUnit: "kWp",
       installationDate: data.details?.installationDate,
       timeZone: data.details?.location?.timeZone,
     };
   }
 
-  private async fetchObservationTime(siteId: string, apiKey: string): Promise<unknown> {
+  private async fetchObservationTime(
+    siteId: string,
+    apiKey: string,
+    signal: AbortSignal,
+  ): Promise<unknown> {
     const url = new URL(`/site/${siteId}/overview`, this.baseUrl);
     url.searchParams.set("api_key", apiKey);
-    const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    const response = await fetch(url, { signal });
     if (!response.ok) return undefined;
 
     const data = (await response.json()) as { overview?: { lastUpdateTime?: unknown } };
