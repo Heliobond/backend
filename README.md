@@ -196,7 +196,7 @@ Request body (one report per request):
 { "name": "LCP", "value": 2345, "rating": "good" }
 ```
 
-- `kind` and `contractErrorName` are bounded metric labels (`frontend_errors_total`).
+- `kind` and `contractErrorName` are bounded metric labels (`frontend_errors_total`). Unknown values are mapped to `"unknown"` to prevent unbounded Prometheus series cardinality.
 - `name` and `rating` label the `frontend_web_vital` histogram.
 - A second scrub pass strips anything resembling a Stellar address (`G...`),
   secret seed (`S...`), contract id (`C...`), XDR blob, or e-mail address before

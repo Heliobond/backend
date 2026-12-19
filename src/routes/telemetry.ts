@@ -12,6 +12,8 @@ import {
   forwardTelemetryToOtlp,
   parseByteSize,
   scrubPii,
+  normalizeErrorKind,
+  normalizeContractErrorName,
 } from "../lib/telemetry";
 
 /**
@@ -89,8 +91,8 @@ export function createTelemetryRouter(limiter: RequestHandler = telemetryLimiter
 
     if (classified.type === "error") {
       frontendErrorsTotal.inc({
-        kind: classified.report.kind,
-        contract_error_name: classified.report.contractErrorName ?? "none",
+        kind: normalizeErrorKind(classified.report.kind),
+        contract_error_name: normalizeContractErrorName(classified.report.contractErrorName),
       });
     } else {
       frontendWebVital.observe(

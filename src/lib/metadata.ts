@@ -32,6 +32,11 @@ export interface MetadataInput {
   location?: unknown;
   installation_date?: unknown;
   custom?: unknown;
+  /**
+   * Array of custom field keys to delete (PATCH only).
+   * Keys listed here will be removed from the custom fields object.
+   */
+  custom_delete?: unknown;
 }
 
 export class MetadataValidationError extends Error {
@@ -117,6 +122,28 @@ function validateCustom(raw: unknown): Record<string, string | number | boolean>
   return out;
 }
 
+/**
+ * Validate an array of custom field keys to delete.
+ * Returns the validated array of keys.
+ */
+function validateCustomDelete(raw: unknown): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new MetadataValidationError("custom_delete must be an array of strings");
+  }
+  const keys: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      throw new MetadataValidationError("custom_delete must contain only string keys");
+    }
+    if (item.trim().length === 0) {
+      throw new MetadataValidationError("custom_delete keys must be non-empty strings");
+    }
+    keys.push(item);
+  }
+  return keys;
+}
+
 /** Validate a full metadata payload, returning a normalised object. */
 export function validateMetadata(
   input: MetadataInput,
@@ -159,7 +186,8 @@ export function setMetadata(projectId: number, input: MetadataInput): ProjectMet
     updated_at: new Date().toISOString(),
   };
   store.set(projectId, meta);
-  return meta;
+  // Return a defensive copy to prevent external mutation of stored data
+  return cloneMetadata(meta);
 }
 
 export function updateMetadata(projectId: number, patch: MetadataInput): ProjectMetadata {
@@ -167,8 +195,36 @@ export function updateMetadata(projectId: number, patch: MetadataInput): Project
   if (!existing) {
     throw new MetadataValidationError("no metadata exists for this project");
   }
-  // Validate the incoming object before spreading it, then check the merged limits.
-  const mergedCustom = { ...existing.custom, ...validateCustom(patch.custom) };
+  
+  // Validate deletion keys first
+  const keysToDelete = validateCustomDelete(patch.custom_delete);
+  
+  // Validate the incoming custom fields
+  const incomingCustom = validateCustom(patch.custom);
+  
+  // Start with existing custom fields
+  const mergedCustom = { ...existing.custom };
+  
+  // Apply deletions
+  for (const key of keysToDelete) {
+    delete mergedCustom[key];
+  }
+  
+  // Apply additions/updates
+  Object.assign(mergedCustom, incomingCustom);
+  
+  // Validate the final result against limits
+  const entries = Object.entries(mergedCustom);
+  if (entries.length > MAX_CUSTOM_FIELDS) {
+    throw new MetadataValidationError(
+      `custom must contain no more than ${MAX_CUSTOM_FIELDS} fields`,
+    );
+  }
+  if (Buffer.byteLength(JSON.stringify(mergedCustom), "utf8") > MAX_CUSTOM_SERIALIZED_BYTES) {
+    throw new MetadataValidationError(
+      `custom values must be no larger than ${MAX_CUSTOM_SERIALIZED_BYTES} bytes in total`,
+    );
+  }
 
   const merged: MetadataInput = {
     name: patch.name ?? existing.name,
@@ -180,10 +236,31 @@ export function updateMetadata(projectId: number, patch: MetadataInput): Project
   return setMetadata(projectId, merged);
 }
 
+/**
+ * Create a deep copy of ProjectMetadata to prevent external mutation.
+ * Returns a defensive snapshot that is safe to expose at the read boundary.
+ */
+function cloneMetadata(meta: ProjectMetadata): ProjectMetadata {
+  return {
+    project_id: meta.project_id,
+    name: meta.name,
+    description: meta.description,
+    location: {
+      label: meta.location.label,
+      ...(meta.location.latitude !== undefined && { latitude: meta.location.latitude }),
+      ...(meta.location.longitude !== undefined && { longitude: meta.location.longitude }),
+    },
+    installation_date: meta.installation_date,
+    custom: { ...meta.custom },
+    updated_at: meta.updated_at,
+  };
+}
+
 export function getMetadata(projectId: number): ProjectMetadata | undefined {
-  return store.get(projectId);
+  const meta = store.get(projectId);
+  return meta ? cloneMetadata(meta) : undefined;
 }
 
 export function listMetadata(): ProjectMetadata[] {
-  return Array.from(store.values());
+  return Array.from(store.values()).map(cloneMetadata);
 }
