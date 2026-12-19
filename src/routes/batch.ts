@@ -4,6 +4,7 @@ import { recordScoreHistory } from "../lib/history";
 import { triggerWebhooks } from "../lib/webhooks";
 import { getSolarData, getSatelliteData } from "./iot";
 import { computeScores } from "../lib/scoring";
+import { getConfiguredSolarScoreInput } from "../lib/scoreService";
 import { updateImpactScore, getTotalProjects, RpcDegradedError } from "../lib/registry";
 import { withProjectLock } from "../lib/request-queue";
 import { tryBeginUpdate, markCompleted, markFailed } from "../lib/duplicate-detection";
@@ -65,7 +66,12 @@ router.post("/score-update", async (req: Request, res: Response) => {
         return { project_id: projectId, skipped: true, skip_reason: reason };
       }
       try {
-        const solar = getSolarData(projectId);
+        const providerInput = await getConfiguredSolarScoreInput(projectId);
+        if (providerInput && "reason" in providerInput) {
+          markCompleted(projectId, lockToken);
+          return { project_id: projectId, skipped: true, skip_reason: providerInput.reason };
+        }
+        const solar = providerInput?.reading ?? getSolarData(projectId);
         const satellite = getSatelliteData(projectId);
         const scores = computeScores({ solar, satellite });
 

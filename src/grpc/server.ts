@@ -142,6 +142,8 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
   let snapshotting = includeSnapshot;
   const bufferedUpdates: ScoreUpdate[] = [];
   let closed = false;
+  let draining = false;
+  let resumeSnapshot: (() => void) | undefined;
   let snapshotTimeout: ReturnType<typeof setTimeout> | undefined;
 
   const cleanup = () => {
@@ -149,11 +151,12 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
     closed = true;
     clearTimeout(snapshotTimeout);
     bufferedUpdates.length = 0;
-    pendingWhileDrained.length = 0;
+    resumeSnapshot?.();
+    resumeSnapshot = undefined;
     scoreEvents.off(SCORE_UPDATE_EVENT, listener);
     call.off("cancelled", cleanup);
     call.off("close", cleanup);
-    call.off("drain", flushPending);
+    call.off("drain", onDrain);
   };
 
   const fail = (code: grpc.status, details: string) => {
@@ -163,61 +166,15 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
     call.emit("error", Object.assign(new Error(details), { code, details }));
   };
 
+  const write = (row: ReturnType<typeof getProjectDetails> | { snapshot_complete: true }) => {
+    // A false result still accepted this row. Only subsequent rows must wait.
+    draining = !call.write(row);
+  };
+
   const writeUpdate = (update: ScoreUpdate) => {
-    const details = getProjectDetails(update.project_id);
-    const canWrite = call.write(includeSnapshot ? { ...details, ...update } : details);
-    // Issue #1025: Honor backpressure — if write() returns false the consumer is
-    // slow. Queue the update and wait for 'drain' before writing more.
-    if (!canWrite) {
-      draining = true;
-      pendingWhileDrained.push(update);
-    }
-  };
-
-  let draining = false;
-  const pendingWhileDrained: ScoreUpdate[] = [];
-
-  const flushPending = () => {
-    draining = false;
-    while (pendingWhileDrained.length > 0 && !closed) {
-      const next = pendingWhileDrained.shift()!;
-      const details = getProjectDetails(next.project_id);
-      const canWrite = call.write(includeSnapshot ? { ...details, ...next } : details);
-      if (!canWrite) {
-        draining = true;
-        return; // wait for next drain event
-      }
-    }
-  };
-
-  call.on("drain", flushPending);
-
-  const listener = (update: ScoreUpdate) => {
-    if (closed) return;
-    if (snapshotting) {
-      if (bufferedUpdates.length >= MAX_BUFFERED_SNAPSHOT_UPDATES) {
-        fail(
-          grpc.status.RESOURCE_EXHAUSTED,
-          "Initial snapshot could not keep up with live updates",
-        );
-        return;
-      }
-      bufferedUpdates.push(update);
-      return;
-    }
-
-    // Issue #1025: If the stream is draining, queue the update (bounded).
-    if (draining) {
-      if (pendingWhileDrained.length >= MAX_BUFFERED_SNAPSHOT_UPDATES) {
-        fail(grpc.status.RESOURCE_EXHAUSTED, "Stream consumer too slow; score update queue full");
-        return;
-      }
-      pendingWhileDrained.push(update);
-      return;
-    }
-
     try {
-      writeUpdate(update);
+      const details = getProjectDetails(update.project_id);
+      write(includeSnapshot ? { ...details, ...update } : details);
     } catch (error) {
       logger.error("[gRPC Stream] failed to send project details", {
         stream_type: "streamProjectScores",
@@ -227,6 +184,35 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
       if (includeSnapshot) fail(grpc.status.INTERNAL, "Unable to send score update");
     }
   };
+
+  const flushUpdates = () => {
+    while (!closed && !draining && bufferedUpdates.length > 0) {
+      writeUpdate(bufferedUpdates.shift()!);
+    }
+  };
+
+  const onDrain = () => {
+    draining = false;
+    const resume = resumeSnapshot;
+    resumeSnapshot = undefined;
+    resume?.();
+    if (!snapshotting) flushUpdates();
+  };
+
+  const listener = (update: ScoreUpdate) => {
+    if (closed) return;
+    if (snapshotting || draining) {
+      if (bufferedUpdates.length >= MAX_BUFFERED_SNAPSHOT_UPDATES) {
+        fail(grpc.status.RESOURCE_EXHAUSTED, "Stream consumer too slow; score update queue full");
+        return;
+      }
+      bufferedUpdates.push(update);
+      return;
+    }
+    writeUpdate(update);
+  };
+
+  call.on("drain", onDrain);
 
   scoreEvents.on(SCORE_UPDATE_EVENT, listener);
   call.on("cancelled", cleanup);
@@ -262,16 +248,22 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
           );
           const exists = await Promise.all(ids.map(projectExists));
           if (closed) return;
-          ids.forEach((id, index) => {
-            if (exists[index]) call.write(getProjectDetails(id));
-          });
+          for (const [index, id] of ids.entries()) {
+            if (!exists[index]) continue;
+            write(getProjectDetails(id));
+            if (draining) {
+              await new Promise<void>((resolve) => {
+                resumeSnapshot = resolve;
+              });
+            }
+            if (closed) return;
+          }
         }
 
         if (closed) return;
-        call.write({ snapshot_complete: true });
-        for (const update of bufferedUpdates) writeUpdate(update);
-        bufferedUpdates.length = 0;
+        write({ snapshot_complete: true });
         snapshotting = false;
+        flushUpdates();
         clearTimeout(snapshotTimeout);
       } catch (error) {
         if (closed) return;

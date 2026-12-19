@@ -2,6 +2,36 @@ import { SolarDataProvider, SolarReading, ProjectCredentials } from "./types";
 import { createHash } from "crypto";
 import { logger } from "../lib/logger";
 
+// SolarEdge overview timestamps are site-local and do not include an offset.
+function observationTime(value: unknown, timeZone: unknown): number | undefined {
+  if (typeof value !== "string" || typeof timeZone !== "string") return undefined;
+  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value)) return undefined;
+  const iso = value.replace(" ", "T");
+  const localAsUtc = Date.parse(iso + "Z");
+  if (!Number.isFinite(localAsUtc) || new Date(localAsUtc).toISOString().slice(0, 19) !== iso) {
+    return undefined;
+  }
+
+  try {
+    const formatter = new Intl.DateTimeFormat("sv-SE", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    const asUtc = (time: number) => Date.parse(formatter.format(time).replace(" ", "T") + "Z");
+    let time = localAsUtc + (localAsUtc - asUtc(localAsUtc));
+    time += localAsUtc - asUtc(time);
+    return asUtc(time) === localAsUtc ? time : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * SolarEdge Monitoring API integration.
  * Issue #653: Real solar inverter data provider.
@@ -27,48 +57,38 @@ export class SolarEdgeProvider implements SolarDataProvider {
     const siteId = credentials.metadata.site_id as string;
     const apiKey = credentials.api_key;
 
-    // Fetch current power and site details
-    const [powerData, siteDetails] = await Promise.all([
+    const [powerData, siteDetails, lastUpdateTime] = await Promise.all([
       this.fetchCurrentPower(siteId, apiKey),
       this.fetchSiteDetails(siteId, apiKey),
+      this.fetchObservationTime(siteId, apiKey).catch(() => undefined),
     ]);
 
     const fetched_at = Date.now();
-    const rawPayload = { powerData, siteDetails, fetched_at };
-
-    // Issue #1020: Reject incomplete responses — missing or non-numeric required fields
-    // produce an unavailable reading rather than synthesizing a zero.
-    if (powerData.power === undefined || powerData.power === null || typeof powerData.power !== "number") {
-      throw new Error("SolarEdge response missing required currentPower field");
+    const rawPayload = { powerData, siteDetails, lastUpdateTime, fetched_at };
+    const { power, unit } = powerData;
+    const { peakPower } = siteDetails;
+    if (typeof power !== "number" || !Number.isFinite(power) || power < 0) {
+      throw new Error("SolarEdge currentPower must be a finite non-negative number");
     }
-    if (!siteDetails.peakPower || typeof siteDetails.peakPower !== "number") {
-      throw new Error("SolarEdge response missing required peakPower field");
+    if (typeof peakPower !== "number" || !Number.isFinite(peakPower) || peakPower <= 0) {
+      throw new Error("SolarEdge peakPower must be a finite positive number");
     }
 
-    // Extract metrics
-    const power_output_kw = powerData.unit === "kW" ? powerData.power : powerData.power / 1000;
+    const power_output_kw = unit === "kW" ? power : power / 1000;
     // Site Details reports installed peak capacity in kWp.
-    const max_power_kw = siteDetails.peakPower;
-    const efficiency_pct =
-      max_power_kw > 0 ? Math.min(100, (power_output_kw / max_power_kw) * 100) : 0;
-
-    // Issue #1021: Capture provider observation time when present.
-    // `observed_at` is the measurement timestamp from the provider;
-    // `fetched_at` remains our retrieval time. When absent, fall back to fetched_at
-    // so callers can detect staleness by comparing the two.
-    const observed_at = siteDetails.lastUpdateTime
-      ? new Date(siteDetails.lastUpdateTime).getTime()
-      : fetched_at;
+    const max_power_kw = peakPower;
+    const efficiency_pct = Math.min(100, (power_output_kw / max_power_kw) * 100);
+    const observed_at = observationTime(lastUpdateTime, siteDetails.timeZone);
 
     return {
-      power_output_kw: Math.round(power_output_kw * 100) / 100,
+      power_output_kw: Number(power_output_kw.toFixed(2)),
       efficiency_pct: Math.round(efficiency_pct * 100) / 100,
-      max_power_kw: Math.round(max_power_kw * 100) / 100,
-      timestamp: observed_at,
+      max_power_kw: Number(max_power_kw.toFixed(2)),
+      timestamp: observed_at ?? fetched_at,
       provenance: {
         source: this.name,
         fetched_at,
-        observed_at,
+        ...(observed_at === undefined ? {} : { observed_at }),
         payload_hash: createHash("sha256").update(JSON.stringify(rawPayload)).digest("hex"),
         external_ref: siteId,
       },
@@ -104,7 +124,7 @@ export class SolarEdgeProvider implements SolarDataProvider {
     // reject it, while preserving an explicit 0 (e.g. a night-time reading).
     const rawPower = data.siteCurrentPowerFlow?.PV?.currentPower;
     return {
-      power: rawPower as number | undefined,
+      power: rawPower,
       unit,
     };
   }
@@ -122,7 +142,7 @@ export class SolarEdgeProvider implements SolarDataProvider {
     }
 
     const data = (await response.json()) as {
-      details?: { peakPower?: number; installationDate?: string; lastUpdateTime?: string };
+      details?: { peakPower?: number; installationDate?: string; location?: { timeZone?: string } };
     };
     logger.debug("[solaredge] Fetched site details", {
       siteId,
@@ -133,8 +153,18 @@ export class SolarEdgeProvider implements SolarDataProvider {
       peakPower: data.details?.peakPower,
       peakPowerUnit: "kWp",
       installationDate: data.details?.installationDate,
-      lastUpdateTime: data.details?.lastUpdateTime,
+      timeZone: data.details?.location?.timeZone,
     };
+  }
+
+  private async fetchObservationTime(siteId: string, apiKey: string): Promise<unknown> {
+    const url = new URL(`/site/${siteId}/overview`, this.baseUrl);
+    url.searchParams.set("api_key", apiKey);
+    const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    if (!response.ok) return undefined;
+
+    const data = (await response.json()) as { overview?: { lastUpdateTime?: unknown } };
+    return data.overview?.lastUpdateTime;
   }
 
   async healthCheck(): Promise<boolean> {

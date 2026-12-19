@@ -1,7 +1,7 @@
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import express from "express";
-import { once } from "events";
+import { EventEmitter, once } from "events";
 import request from "supertest";
 import path from "path";
 import { startGrpcServer } from "../grpc/server";
@@ -34,11 +34,15 @@ describe("gRPC Service Integration", () => {
   let server: grpc.Server;
   let client: any;
   let consumerKey: string;
+  let streamHandler: (call: unknown) => void;
   const PORT = 50055;
 
   beforeAll(async () => {
     process.env.ADMIN_API_KEY = "grpc-admin-key";
+    const addService = jest.spyOn(grpc.Server.prototype, "addService");
     server = startGrpcServer(PORT);
+    streamHandler = addService.mock.calls[0][1].StreamProjectScores as typeof streamHandler;
+    addService.mockRestore();
 
     client = new heliobondProto.HeliobondService(
       `localhost:${PORT}`,
@@ -293,6 +297,94 @@ describe("gRPC Service Integration", () => {
     scoreEvents.emit(SCORE_UPDATE_EVENT, { project_id: 3, credit_quality: 86 });
     expect((await live)[0]).toMatchObject({ project_id: 3, credit_quality: 86 });
     stream.cancel();
+  });
+
+  function fakeWritable(includeSnapshot: boolean) {
+    const metadata = new grpc.Metadata();
+    metadata.add("authorization", "Bearer grpc-admin-key");
+    return Object.assign(new EventEmitter(), {
+      metadata,
+      request: { include_initial_snapshot: includeSnapshot },
+      write: jest.fn((_row: unknown) => true),
+    });
+  }
+
+  function emitScore(projectId: number) {
+    scoreEvents.emit(SCORE_UPDATE_EVENT, {
+      project_id: projectId,
+      credit_quality: 84,
+      green_impact: 82,
+      timestamp: projectId,
+    });
+  }
+
+  it("sends each live update once and pauses again if replay hits backpressure", () => {
+    const call = fakeWritable(false);
+    call.write.mockReturnValueOnce(false).mockReturnValueOnce(false);
+    streamHandler(call);
+    try {
+      [1, 2, 3].forEach(emitScore);
+      expect(call.write.mock.calls.map(([row]) => row)).toEqual([
+        expect.objectContaining({ project_id: 1 }),
+      ]);
+
+      call.emit("drain");
+      expect(call.write).toHaveBeenCalledTimes(2);
+      call.emit("drain");
+      expect(call.write.mock.calls.map(([row]) => row)).toEqual(
+        [1, 2, 3].map((project_id) => expect.objectContaining({ project_id })),
+      );
+    } finally {
+      call.emit("close");
+    }
+    expect(call.listenerCount("drain")).toBe(0);
+  });
+
+  it("pauses snapshot rows and the handoff marker before replaying live updates", async () => {
+    const call = fakeWritable(true);
+    call.write.mockReturnValueOnce(false).mockReturnValueOnce(true).mockReturnValueOnce(false);
+    streamHandler(call);
+    const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+      emitScore(3);
+      await flush();
+      expect(call.write.mock.calls.map(([row]) => row)).toEqual([
+        expect.objectContaining({ project_id: 1 }),
+      ]);
+
+      call.emit("drain");
+      await flush();
+      expect(call.write.mock.calls.map(([row]) => row)).toEqual([
+        expect.objectContaining({ project_id: 1 }),
+        expect.objectContaining({ project_id: 2 }),
+        { snapshot_complete: true },
+      ]);
+
+      emitScore(4);
+      call.emit("drain");
+      expect(call.write.mock.calls.slice(3).map(([row]) => row)).toEqual(
+        [3, 4].map((project_id) => expect.objectContaining({ project_id })),
+      );
+    } finally {
+      call.emit("close");
+    }
+  });
+
+  it("discards a paused queue and removes listeners when the queue reaches its limit", () => {
+    const call = fakeWritable(false);
+    const errors = jest.fn();
+    call.on("error", errors);
+    call.write.mockReturnValue(false);
+    const listeners = scoreEvents.listenerCount(SCORE_UPDATE_EVENT);
+    streamHandler(call);
+    for (let index = 0; index < 1002; index++) emitScore(1);
+
+    expect(call.write).toHaveBeenCalledTimes(1);
+    expect(errors).toHaveBeenCalledWith(
+      expect.objectContaining({ code: grpc.status.RESOURCE_EXHAUSTED }),
+    );
+    expect(call.listenerCount("drain")).toBe(0);
+    expect(scoreEvents.listenerCount(SCORE_UPDATE_EVENT)).toBe(listeners);
   });
 
   it("rejects a snapshot above the registry scan limit", async () => {
