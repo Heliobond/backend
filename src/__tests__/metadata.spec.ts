@@ -40,6 +40,25 @@ describe("project metadata routes", () => {
       .expect(400);
   });
 
+  it.each(["2025-02-29", "2024-02-30", "2025-04-31"])(
+    "rejects the impossible installation date %s",
+    async (installation_date) => {
+      await request(app)
+        .put("/metadata/2")
+        .send({ ...valid, installation_date })
+        .expect(400);
+    },
+  );
+
+  it("preserves a valid leap day", async () => {
+    const installation_date = "2024-02-29";
+    const response = await request(app)
+      .put("/metadata/2")
+      .send({ ...valid, installation_date })
+      .expect(200);
+    expect(response.body.installation_date).toBe(installation_date);
+  });
+
   it("PUT /metadata/:id — rejects missing location label", async () => {
     await request(app)
       .put("/metadata/2")

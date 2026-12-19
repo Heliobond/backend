@@ -1327,7 +1327,43 @@ export interface paths {
       path?: never;
       cookie?: never;
     };
-    get?: never;
+    /** List applications owned by the authenticated wallet */
+    get: {
+      parameters: {
+        query?: {
+          limit?: number;
+          offset?: number;
+        };
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description Wallet-owned applications and pagination metadata */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": {
+              applications: components["schemas"]["CreatorApplication"][];
+              total: number;
+              offset: number;
+              limit: number;
+              hasMore: boolean;
+            };
+          };
+        };
+        /** @description Wallet authentication required */
+        401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
+      };
+    };
     put?: never;
     /** Submit a creator application */
     post: {

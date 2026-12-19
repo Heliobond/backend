@@ -129,6 +129,22 @@ function extractIdempotencyKey(req: Request): string | undefined {
   return rawPrimary ?? rawFallback;
 }
 
+/** GET /v1/creators/applications — list applications owned by the authenticated wallet. */
+creatorApplicationsRouter.get(
+  "/applications",
+  (req: Request, res: Response, next: NextFunction) => {
+    const wallet = req.walletAddress;
+    if (!wallet) return next(new ApiError(401, "unauthorized", "Wallet authentication required"));
+    res.set("Cache-Control", "private, no-store");
+    res.json(
+      paginateApplications(
+        listApplications().filter((app) => app.wallet === wallet),
+        req,
+      ),
+    );
+  },
+);
+
 /** POST /v1/creators/applications — submit project metadata for review. */
 creatorApplicationsRouter.post(
   "/applications",
@@ -286,21 +302,24 @@ function applicationId(req: Request): string {
   return id;
 }
 
-/** GET /v1/admin/creators/applications — list applications. */
-creatorAdminRouter.get("/applications", (req: Request, res: Response) => {
-  const allApps = listApplications();
+function paginateApplications(allApps: CreatorApplication[], req: Request) {
   const limitRaw = req.query.limit;
   const offsetRaw = req.query.offset;
   const limit = limitRaw !== undefined ? Math.min(100, Math.max(1, Number(limitRaw) || 20)) : 20;
   const offset = offsetRaw !== undefined ? Math.max(0, Number(offsetRaw) || 0) : 0;
   const paginated = allApps.slice(offset, offset + limit);
-  res.json({
+  return {
     applications: paginated,
     total: allApps.length,
     offset,
     limit,
     hasMore: offset + paginated.length < allApps.length,
-  });
+  };
+}
+
+/** GET /v1/admin/creators/applications — list applications. */
+creatorAdminRouter.get("/applications", (req: Request, res: Response) => {
+  res.json(paginateApplications(listApplications(), req));
 });
 
 /** GET /v1/admin/creators/applications/:id — fetch one application. */

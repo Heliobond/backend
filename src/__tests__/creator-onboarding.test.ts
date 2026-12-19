@@ -134,6 +134,48 @@ describe("creator onboarding pipeline (#771)", () => {
     delete process.env.WALLET_AUTH_REQUIRE_SIGNATURE;
   });
 
+  it("paginates only the authenticated wallet's applications and includes review outcomes", async () => {
+    const other = await request(app)
+      .post("/creators/applications")
+      .set("x-wallet-address", WHITELISTER)
+      .send(validMetadata)
+      .expect(201);
+    const first = await submit(app).expect(201);
+    const second = await submit(app, { ...validMetadata, name: "Another installation" }).expect(
+      201,
+    );
+    await moveToReview(app, second.body.id);
+
+    await request(app).get("/creators/applications").expect(401);
+    const page = await request(app)
+      .get("/creators/applications?limit=1")
+      .set("x-wallet-address", WALLET)
+      .expect(200);
+    expect(page.body).toMatchObject({
+      applications: [{ id: first.body.id }],
+      total: 2,
+      limit: 1,
+      offset: 0,
+      hasMore: true,
+    });
+    const next = await request(app)
+      .get("/creators/applications?limit=1&offset=1")
+      .set("x-wallet-address", WALLET)
+      .expect(200);
+    expect(next.body).toMatchObject({
+      applications: [{ id: second.body.id, status: "in_review" }],
+      total: 2,
+      offset: 1,
+      hasMore: false,
+    });
+    const admin = await request(app)
+      .get("/admin/creators/applications")
+      .set("Authorization", `Bearer ${ADMIN_KEY}`)
+      .expect(200);
+    expect(admin.body.total).toBe(3);
+    expect(admin.body.applications[0].id).toBe(other.body.id);
+  });
+
   describe("POST /creators/applications", () => {
     it("accepts valid metadata and creates a submitted application", async () => {
       const res = await submit(app).expect(201);
@@ -728,6 +770,27 @@ describe("creator onboarding pipeline (#771)", () => {
   });
 
   describe("wallet signature option", () => {
+    it("requires a signed request to list a wallet's applications", async () => {
+      process.env.WALLET_AUTH_REQUIRE_SIGNATURE = "true";
+      const keypair = Keypair.random();
+      const wallet = keypair.publicKey();
+      const application = submitApplication(wallet, validMetadata);
+      const path = "/creators/applications";
+      const timestamp = Date.now().toString();
+      const signature = keypair.sign(Buffer.from(walletChallenge(timestamp, "GET", path, "")));
+
+      await request(app).get(path).set("x-wallet-address", wallet).expect(401);
+      const response = await request(app)
+        .get(path)
+        .set("x-wallet-address", wallet)
+        .set("x-wallet-signature", Buffer.from(signature).toString("base64"))
+        .set("x-wallet-timestamp", timestamp)
+        .expect(200);
+      expect(response.body.applications.map((entry: { id: string }) => entry.id)).toEqual([
+        application.id,
+      ]);
+    });
+
     it("requires a valid signature when WALLET_AUTH_REQUIRE_SIGNATURE=true", async () => {
       process.env.WALLET_AUTH_REQUIRE_SIGNATURE = "true";
       const keypair = Keypair.random();

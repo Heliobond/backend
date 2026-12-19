@@ -415,6 +415,7 @@ export { app };
  */
 function bootstrap(): void {
   initEnv();
+  getImpactCertificatePublicKey();
   const pinnerConfig = resolveMetadataPinnerConfig(process.env);
   if (pinnerConfig.mode === "http" && pinnerConfig.url) {
     logger.info("[startup] creator metadata pinner configured", {

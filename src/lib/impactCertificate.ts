@@ -1,4 +1,10 @@
-import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  sign,
+} from "node:crypto";
 
 export type CertificateFormat = "json" | "pdf";
 
@@ -48,13 +54,44 @@ const GRID_EMISSION_FACTOR_KG_PER_KWH = 0.442;
 const PRIVATE_KEY_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 const PUBLIC_KEY_URL = "/.well-known/heliobond-impact-key";
 
+let localSigningKey: ReturnType<typeof createPrivateKey> | undefined;
+
 function privateKey() {
   const configured = process.env.IMPACT_CERTIFICATE_PRIVATE_KEY?.trim();
-  const seed = configured
-    ? Buffer.from(configured, "base64")
-    : createHash("sha256").update("heliobond-impact-certificate-development-key").digest();
-  const der = configured ? seed : Buffer.concat([PRIVATE_KEY_PREFIX, seed]);
-  return createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+  if (!configured) {
+    if (process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test") {
+      localSigningKey ??= generateKeyPairSync("ed25519").privateKey;
+      return localSigningKey;
+    }
+    throw new Error("IMPACT_CERTIFICATE_PRIVATE_KEY is required");
+  }
+
+  const seed = Buffer.from(configured, "base64");
+  if (seed.length !== 32 || seed.toString("base64") !== configured) {
+    throw new Error("IMPACT_CERTIFICATE_PRIVATE_KEY must be a base64-encoded 32-byte Ed25519 seed");
+  }
+  return createPrivateKey({
+    key: Buffer.concat([PRIVATE_KEY_PREFIX, seed]),
+    format: "der",
+    type: "pkcs8",
+  });
+}
+
+export function isImpactCertificatePeriod(value: unknown): value is string {
+  return typeof value === "string" && value.length === 7 && /^\d{4}-Q[1-4]$/.test(value);
+}
+
+function daysInQuarter(period: string): number {
+  if (!isImpactCertificatePeriod(period)) {
+    throw new Error("period must use YYYY-Q1 through YYYY-Q4 format");
+  }
+  const year = Number(period.slice(0, 4));
+  const quarter = Number(period.slice(-1));
+  const start = new Date(0);
+  const end = new Date(0);
+  start.setUTCFullYear(year, (quarter - 1) * 3, 1);
+  end.setUTCFullYear(year, quarter * 3, 1);
+  return (end.getTime() - start.getTime()) / 86_400_000;
 }
 
 export function getImpactCertificatePublicKey(): string {
@@ -75,10 +112,11 @@ export function buildImpactCertificate(
   period: string,
   projects: ImpactProjectInput[],
 ): ImpactCertificate {
+  const days = daysInQuarter(period);
   const totalFunding = projects.reduce((sum, project) => sum + Math.max(project.funding, 0), 0);
   const rows = projects.map((project) => {
     const share = totalFunding > 0 ? Math.max(project.funding, 0) / totalFunding : 0;
-    const outputKwh = Math.max(project.power_output_kw, 0) * 24 * 365;
+    const outputKwh = Math.max(project.power_output_kw, 0) * 24 * days;
     return {
       project_id: project.id,
       certified: project.certified,
@@ -98,8 +136,7 @@ export function buildImpactCertificate(
     };
   });
 
-  const unsigned = {
-    certificate_id: `impact-${createHash("sha256").update(`${investorAddress}:${period}`).digest("hex").slice(0, 24)}`,
+  const content = {
     schema_version: "1.0" as const,
     investor_address: investorAddress,
     period,
@@ -109,7 +146,7 @@ export function buildImpactCertificate(
       avoided_emissions_unit: "tCO2e" as const,
       grid_emission_factor_kg_per_kwh: GRID_EMISSION_FACTOR_KG_PER_KWH,
       attribution: "time-weighted pool share" as const,
-      note: "Measured annualized output is attributed by each project's investment share for the requested reporting period; only certified projects are treated as verified impact.",
+      note: "Estimated output for the reporting quarter is attributed by each project's investment share for the requested reporting period; only certified projects are treated as verified impact.",
     },
     projects: rows,
     carbon_credit_balance: {
@@ -126,6 +163,8 @@ export function buildImpactCertificate(
       },
     },
   };
+  const certificateId = createHash("sha256").update(JSON.stringify(content)).digest("hex");
+  const unsigned = { certificate_id: `impact-${certificateId}`, ...content };
   const signature = sign(null, Buffer.from(canonicalPayload(unsigned)), privateKey()).toString(
     "base64",
   );
