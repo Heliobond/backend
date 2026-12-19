@@ -27,11 +27,22 @@ export class SolarEdgeProvider implements SolarDataProvider {
     const siteId = credentials.metadata.site_id as string;
     const apiKey = credentials.api_key;
 
-    // Fetch current power and site details
-    const [powerData, siteDetails] = await Promise.all([
-      this.fetchCurrentPower(siteId, apiKey),
-      this.fetchSiteDetails(siteId, apiKey),
-    ]);
+    // Shared cancellation scope: if either request fails the other is aborted.
+    const controller = new AbortController();
+
+    let powerData: Awaited<ReturnType<typeof this.fetchCurrentPower>>;
+    let siteDetails: Awaited<ReturnType<typeof this.fetchSiteDetails>>;
+
+    try {
+      // Fetch current power and site details
+      [powerData, siteDetails] = await Promise.all([
+        this.fetchCurrentPower(siteId, apiKey, controller.signal),
+        this.fetchSiteDetails(siteId, apiKey, controller.signal),
+      ]);
+    } catch (err) {
+      controller.abort();
+      throw err;
+    }
 
     const rawPayload = { powerData, siteDetails, fetched_at: Date.now() };
 
@@ -56,12 +67,12 @@ export class SolarEdgeProvider implements SolarDataProvider {
     };
   }
 
-  private async fetchCurrentPower(siteId: string, apiKey: string) {
+  private async fetchCurrentPower(siteId: string, apiKey: string, signal?: AbortSignal) {
     const url = `${this.baseUrl}/site/${siteId}/currentPowerFlow.json?api_key=${apiKey}`;
 
     const response = await fetch(url, {
       headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(10000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
     });
 
     if (!response.ok) {
@@ -87,12 +98,12 @@ export class SolarEdgeProvider implements SolarDataProvider {
     };
   }
 
-  private async fetchSiteDetails(siteId: string, apiKey: string) {
+  private async fetchSiteDetails(siteId: string, apiKey: string, signal?: AbortSignal) {
     const url = `${this.baseUrl}/site/${siteId}/details.json?api_key=${apiKey}`;
 
     const response = await fetch(url, {
       headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(10000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
     });
 
     if (!response.ok) {
