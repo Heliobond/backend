@@ -142,6 +142,8 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
   let snapshotting = includeSnapshot;
   const bufferedUpdates: ScoreUpdate[] = [];
   let closed = false;
+  let draining = false;
+  let resumeSnapshot: (() => void) | undefined;
   let snapshotTimeout: ReturnType<typeof setTimeout> | undefined;
 
   const cleanup = () => {
@@ -149,9 +151,12 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
     closed = true;
     clearTimeout(snapshotTimeout);
     bufferedUpdates.length = 0;
+    resumeSnapshot?.();
+    resumeSnapshot = undefined;
     scoreEvents.off(SCORE_UPDATE_EVENT, listener);
     call.off("cancelled", cleanup);
     call.off("close", cleanup);
+    call.off("drain", onDrain);
   };
 
   const fail = (code: grpc.status, details: string) => {
@@ -161,27 +166,15 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
     call.emit("error", Object.assign(new Error(details), { code, details }));
   };
 
-  const writeUpdate = (update: ScoreUpdate) => {
-    const details = getProjectDetails(update.project_id);
-    call.write(includeSnapshot ? { ...details, ...update } : details);
+  const write = (row: ReturnType<typeof getProjectDetails> | { snapshot_complete: true }) => {
+    // A false result still accepted this row. Only subsequent rows must wait.
+    draining = !call.write(row);
   };
 
-  const listener = (update: ScoreUpdate) => {
-    if (closed) return;
-    if (snapshotting) {
-      if (bufferedUpdates.length >= MAX_BUFFERED_SNAPSHOT_UPDATES) {
-        fail(
-          grpc.status.RESOURCE_EXHAUSTED,
-          "Initial snapshot could not keep up with live updates",
-        );
-        return;
-      }
-      bufferedUpdates.push(update);
-      return;
-    }
-
+  const writeUpdate = (update: ScoreUpdate) => {
     try {
-      writeUpdate(update);
+      const details = getProjectDetails(update.project_id);
+      write(includeSnapshot ? { ...details, ...update } : details);
     } catch (error) {
       logger.error("[gRPC Stream] failed to send project details", {
         stream_type: "streamProjectScores",
@@ -191,6 +184,35 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
       if (includeSnapshot) fail(grpc.status.INTERNAL, "Unable to send score update");
     }
   };
+
+  const flushUpdates = () => {
+    while (!closed && !draining && bufferedUpdates.length > 0) {
+      writeUpdate(bufferedUpdates.shift()!);
+    }
+  };
+
+  const onDrain = () => {
+    draining = false;
+    const resume = resumeSnapshot;
+    resumeSnapshot = undefined;
+    resume?.();
+    if (!snapshotting) flushUpdates();
+  };
+
+  const listener = (update: ScoreUpdate) => {
+    if (closed) return;
+    if (snapshotting || draining) {
+      if (bufferedUpdates.length >= MAX_BUFFERED_SNAPSHOT_UPDATES) {
+        fail(grpc.status.RESOURCE_EXHAUSTED, "Stream consumer too slow; score update queue full");
+        return;
+      }
+      bufferedUpdates.push(update);
+      return;
+    }
+    writeUpdate(update);
+  };
+
+  call.on("drain", onDrain);
 
   scoreEvents.on(SCORE_UPDATE_EVENT, listener);
   call.on("cancelled", cleanup);
@@ -226,16 +248,22 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
           );
           const exists = await Promise.all(ids.map(projectExists));
           if (closed) return;
-          ids.forEach((id, index) => {
-            if (exists[index]) call.write(getProjectDetails(id));
-          });
+          for (const [index, id] of ids.entries()) {
+            if (!exists[index]) continue;
+            write(getProjectDetails(id));
+            if (draining) {
+              await new Promise<void>((resolve) => {
+                resumeSnapshot = resolve;
+              });
+            }
+            if (closed) return;
+          }
         }
 
         if (closed) return;
-        call.write({ snapshot_complete: true });
-        for (const update of bufferedUpdates) writeUpdate(update);
-        bufferedUpdates.length = 0;
+        write({ snapshot_complete: true });
         snapshotting = false;
+        flushUpdates();
         clearTimeout(snapshotTimeout);
       } catch (error) {
         if (closed) return;
@@ -305,14 +333,17 @@ function chatProjectScores(call: grpc.ServerDuplexStream<any, any>) {
  * Certificate key material is never logged.
  */
 function resolveGrpcCredentials(): grpc.ServerCredentials {
-  const certPem = process.env.GRPC_TLS_CERT;
-  const keyPem = process.env.GRPC_TLS_KEY;
-  const caPem = process.env.GRPC_TLS_CA;
+  const certPem = process.env.GRPC_TLS_CERT?.trim();
+  const keyPem = process.env.GRPC_TLS_KEY?.trim();
+  const caPem = process.env.GRPC_TLS_CA?.trim();
 
-  if (certPem && keyPem) {
+  if (certPem || keyPem || caPem) {
+    if (!certPem || !keyPem) {
+      throw new Error("gRPC TLS requires both GRPC_TLS_CERT and GRPC_TLS_KEY");
+    }
     const keyCertPairs = [{ cert_chain: Buffer.from(certPem), private_key: Buffer.from(keyPem) }];
     const rootCerts = caPem ? Buffer.from(caPem) : null;
-    const checkClientCert = caPem !== undefined;
+    const checkClientCert = Boolean(caPem);
     logger.info(`[gRPC] TLS enabled${checkClientCert ? " (mTLS)" : ""}`);
     return grpc.ServerCredentials.createSsl(rootCerts, keyCertPairs, checkClientCert);
   }
@@ -328,6 +359,7 @@ export function startGrpcServer(
   port: number = 50051,
   handleBindError: (err: NodeJS.ErrnoException, port: number | string) => void = handleListenError,
 ): grpc.Server {
+  const credentials = resolveGrpcCredentials();
   const server = new grpc.Server({
     "grpc.keepalive_time_ms": 120000,
     "grpc.keepalive_timeout_ms": 20000,
@@ -341,7 +373,6 @@ export function startGrpcServer(
     ChatProjectScores: chatProjectScores,
   });
 
-  const credentials = resolveGrpcCredentials();
   server.bindAsync(`0.0.0.0:${port}`, credentials, (err, boundPort) => {
     if (err) {
       handleBindError(err as NodeJS.ErrnoException, port);

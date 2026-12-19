@@ -6,12 +6,15 @@ import {
   frontendErrorsTotal,
   frontendTelemetryRejectionsTotal,
   frontendWebVital,
+  frontendWebVitalCls,
 } from "../lib/prometheus";
 import {
   classifyTelemetryReport,
   forwardTelemetryToOtlp,
   parseByteSize,
   scrubPii,
+  normalizeErrorKind,
+  classifyContractErrorName,
 } from "../lib/telemetry";
 
 /**
@@ -89,14 +92,21 @@ export function createTelemetryRouter(limiter: RequestHandler = telemetryLimiter
 
     if (classified.type === "error") {
       frontendErrorsTotal.inc({
-        kind: classified.report.kind,
-        contract_error_name: classified.report.contractErrorName ?? "none",
+        kind: normalizeErrorKind(classified.report.kind),
+        contract_error_name: classifyContractErrorName(classified.report),
+        contract_source: classified.report.contractSource ?? "unknown",
       });
     } else {
-      frontendWebVital.observe(
-        { name: classified.report.name, rating: classified.report.rating },
-        classified.report.value,
-      );
+      // CLS is unitless; all other vitals are in milliseconds. Route each to
+      // its metric-appropriate histogram so buckets stay meaningful (#1015).
+      if (classified.report.name === "CLS") {
+        frontendWebVitalCls.observe({ rating: classified.report.rating }, classified.report.value);
+      } else {
+        frontendWebVital.observe(
+          { name: classified.report.name, rating: classified.report.rating },
+          classified.report.value,
+        );
+      }
     }
 
     forwardTelemetryToOtlp(classified);

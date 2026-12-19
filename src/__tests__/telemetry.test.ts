@@ -14,6 +14,12 @@ import {
   parseByteSize,
   redactPiiString,
   scrubPii,
+  normalizeErrorKind,
+  normalizeContractErrorName,
+  normalizeNavigationType,
+  KNOWN_ERROR_KINDS,
+  KNOWN_CONTRACT_ERROR_NAMES,
+  KNOWN_NAVIGATION_TYPES,
 } from "../lib/telemetry";
 
 // A syntactically valid-looking Stellar ed25519 address (G + 55 base32 chars).
@@ -168,14 +174,48 @@ describe("POST /v1/telemetry (#770)", () => {
         .post("/v1/telemetry")
         .set("Content-Type", "text/plain")
         .send(
-          JSON.stringify({ kind: "runtime", message: "boom", contractErrorName: "InvalidScore" }),
+          JSON.stringify({
+            kind: "runtime",
+            message: "boom",
+            contractErrorName: "UpdateTooFrequent",
+          }),
         )
         .expect(204);
 
       const text = await metricsText(app);
       expect(text).toContain("frontend_errors_total");
       expect(text).toContain('kind="runtime"');
-      expect(text).toContain('contract_error_name="InvalidScore"');
+      expect(text).toContain('contract_error_name="UpdateTooFrequent"');
+    });
+
+    it("decodes overlapping codes using the reported contract source", async () => {
+      for (const contractSource of ["registry", "vault"]) {
+        await request(app)
+          .post("/v1/telemetry")
+          .send({
+            kind: "contract",
+            message: "contract error",
+            contractSource,
+            contractErrorCode: 2,
+            contractErrorName: "Paused",
+          })
+          .expect(204);
+      }
+      const metrics = await metricsText(app);
+      expect(metrics).toContain(
+        'contract_error_name="UpdateTooFrequent",contract_source="registry"',
+      );
+      expect(metrics).toContain('contract_error_name="Unauthorized",contract_source="vault"');
+    });
+
+    it("records CLS in unitless buckets", async () => {
+      await request(app)
+        .post("/v1/telemetry")
+        .send({ name: "CLS", value: 0.12, rating: "needs-improvement" })
+        .expect(204);
+      const metrics = await metricsText(app);
+      expect(metrics).toMatch(/frontend_web_vital_cls_bucket\{[^}]*le="0\.15"[^}]*\} 1/);
+      expect(metrics).not.toContain('name="CLS"');
     });
 
     it('uses contract_error_name="none" when no contract error is present', async () => {
@@ -302,12 +342,229 @@ describe("telemetry helpers (#770)", () => {
       expect(isWebVitalReport({ name: "LCP", value: -1, rating: "good" })).toBe(false);
     });
 
+    it.each([
+      { id: "x".repeat(65) },
+      { delta: -1 },
+      { delta: Infinity },
+      { navigationType: "bad type" },
+      { timestamp: 0 },
+      { timestamp: 4_102_444_800_001 },
+    ])("rejects unbounded optional Web Vital fields %o", (fields) => {
+      expect(isWebVitalReport({ name: "CLS", value: 0, rating: "good", ...fields })).toBe(false);
+    });
+
     it("classifies errors before web vitals", () => {
       expect(classifyTelemetryReport({ kind: "runtime", message: "boom" })?.type).toBe("error");
       expect(classifyTelemetryReport({ name: "INP", value: 200, rating: "good" })?.type).toBe(
         "web-vital",
       );
       expect(classifyTelemetryReport({ hello: "world" })).toBeNull();
+    });
+  });
+
+  describe("label normalization (#issue-3)", () => {
+    describe("normalizeErrorKind", () => {
+      it("returns known kinds unchanged", () => {
+        for (const kind of KNOWN_ERROR_KINDS) {
+          expect(normalizeErrorKind(kind)).toBe(kind);
+        }
+      });
+
+      it('maps unknown kinds to "unknown"', () => {
+        expect(normalizeErrorKind("custom_error_type")).toBe("unknown");
+        expect(normalizeErrorKind("weird-kind")).toBe("unknown");
+        expect(normalizeErrorKind("FutureErrorType")).toBe("unknown");
+      });
+
+      it("bounds series even with many distinct unknown values", () => {
+        const unknownKinds = ["type1", "type2", "type3", "custom", "future"];
+        const normalized = unknownKinds.map(normalizeErrorKind);
+        const uniqueNormalized = new Set(normalized);
+        expect(uniqueNormalized.size).toBe(1);
+        expect(uniqueNormalized.has("unknown")).toBe(true);
+      });
+    });
+
+    describe("normalizeContractErrorName", () => {
+      it('returns "none" for undefined', () => {
+        expect(normalizeContractErrorName(undefined)).toBe("none");
+      });
+
+      it("returns known contract error names unchanged", () => {
+        for (const name of KNOWN_CONTRACT_ERROR_NAMES) {
+          expect(normalizeContractErrorName(name)).toBe(name);
+        }
+      });
+
+      it('maps unknown contract error names to "unknown"', () => {
+        expect(normalizeContractErrorName("InvalidScore")).toBe("unknown");
+        expect(normalizeContractErrorName("CustomError")).toBe("unknown");
+        expect(normalizeContractErrorName("FutureContractError")).toBe("unknown");
+      });
+
+      it("bounds series even with many distinct unknown values", () => {
+        const unknownNames = [
+          "Error1",
+          "Error2",
+          "Error3",
+          "CustomError",
+          "FutureError",
+          "InvalidScore",
+        ];
+        const normalized = unknownNames.map(normalizeContractErrorName);
+        const uniqueNormalized = new Set(normalized);
+        expect(uniqueNormalized.size).toBe(1);
+        expect(uniqueNormalized.has("unknown")).toBe(true);
+      });
+    });
+
+    it("known registry contract errors remain distinguishable", () => {
+      const registryErrors = [
+        "NotWhitelisted",
+        "UpdateTooFrequent",
+        "ProjectArchived",
+        "Paused",
+        "ProjectNotFound",
+        "ScoresOutOfRange",
+      ];
+      for (const name of registryErrors) {
+        expect(normalizeContractErrorName(name)).toBe(name);
+      }
+    });
+
+    it("known vault contract errors remain distinguishable", () => {
+      const vaultErrors = ["VaultPaused", "Unauthorized", "InsufficientBalance"];
+      for (const name of vaultErrors) {
+        expect(normalizeContractErrorName(name)).toBe(name);
+      }
+    });
+  });
+
+  describe("navigation type normalization (#issue-4)", () => {
+    it('returns "unknown" for undefined', () => {
+      expect(normalizeNavigationType(undefined)).toBe("unknown");
+    });
+
+    it("returns known navigation types unchanged", () => {
+      for (const type of KNOWN_NAVIGATION_TYPES) {
+        expect(normalizeNavigationType(type)).toBe(type);
+      }
+    });
+
+    it("preserves standard Navigation Timing API types", () => {
+      expect(normalizeNavigationType("navigate")).toBe("navigate");
+      expect(normalizeNavigationType("reload")).toBe("reload");
+      expect(normalizeNavigationType("back_forward")).toBe("back_forward");
+      expect(normalizeNavigationType("back-forward")).toBe("back-forward");
+      expect(normalizeNavigationType("prerender")).toBe("prerender");
+      expect(normalizeNavigationType("restore")).toBe("restore");
+    });
+
+    it('maps unknown navigation types to "unknown"', () => {
+      expect(normalizeNavigationType("custom")).toBe("unknown");
+      expect(normalizeNavigationType("weird-type")).toBe("unknown");
+      expect(normalizeNavigationType("FutureNavType")).toBe("unknown");
+    });
+
+    it("bounds attributes even with many distinct unknown values", () => {
+      const unknownTypes = ["type1", "type2", "type3", "custom", "future"];
+      const normalized = unknownTypes.map(normalizeNavigationType);
+      const uniqueNormalized = new Set(normalized);
+      expect(uniqueNormalized.size).toBe(1);
+      expect(uniqueNormalized.has("unknown")).toBe(true);
+    });
+  });
+});
+
+describe("Prometheus label normalization integration", () => {
+  let app: Express;
+
+  beforeEach(() => {
+    resetCsrfStore();
+    register.resetMetrics();
+    app = buildApp();
+  });
+
+  describe("error kind normalization", () => {
+    it("normalizes unknown error kinds in metrics", async () => {
+      await request(app)
+        .post("/v1/telemetry")
+        .send({ kind: "custom_unknown_kind", message: "test error" })
+        .expect(204);
+
+      const text = await metricsText(app);
+      expect(text).toContain('kind="unknown"');
+      expect(text).not.toContain('kind="custom_unknown_kind"');
+    });
+
+    it("normalizes unknown contract error names in metrics", async () => {
+      await request(app)
+        .post("/v1/telemetry")
+        .send({ kind: "contract", message: "error", contractErrorName: "InvalidScore" })
+        .expect(204);
+
+      const text = await metricsText(app);
+      expect(text).toContain('contract_error_name="unknown"');
+      expect(text).not.toContain('contract_error_name="InvalidScore"');
+    });
+
+    it("preserves known error kinds in metrics", async () => {
+      await request(app)
+        .post("/v1/telemetry")
+        .send({ kind: "runtime", message: "test" })
+        .expect(204);
+
+      const text = await metricsText(app);
+      expect(text).toContain('kind="runtime"');
+    });
+
+    it("preserves known contract error names in metrics", async () => {
+      await request(app)
+        .post("/v1/telemetry")
+        .send({ kind: "contract", message: "error", contractErrorName: "UpdateTooFrequent" })
+        .expect(204);
+
+      const text = await metricsText(app);
+      expect(text).toContain('contract_error_name="UpdateTooFrequent"');
+    });
+
+    it("produces bounded series for many unknown kinds", async () => {
+      const unknownKinds = ["kind1", "kind2", "kind3", "kind4", "kind5"];
+      for (const kind of unknownKinds) {
+        await request(app).post("/v1/telemetry").send({ kind, message: "test" }).expect(204);
+      }
+
+      const text = await metricsText(app);
+      // All unknown kinds should map to the same series
+      const unknownKindMatches = text.match(/kind="unknown"/g);
+      expect(unknownKindMatches).toBeDefined();
+      expect(unknownKindMatches!.length).toBeGreaterThan(0);
+
+      // Should not create individual series for each unknown kind
+      for (const kind of unknownKinds) {
+        expect(text).not.toContain(`kind="${kind}"`);
+      }
+    });
+
+    it("produces bounded series for many unknown contract error names", async () => {
+      const unknownNames = ["Error1", "Error2", "Error3", "Error4", "Error5"];
+      for (const name of unknownNames) {
+        await request(app)
+          .post("/v1/telemetry")
+          .send({ kind: "contract", message: "error", contractErrorName: name })
+          .expect(204);
+      }
+
+      const text = await metricsText(app);
+      // All unknown names should map to the same series
+      const unknownNameMatches = text.match(/contract_error_name="unknown"/g);
+      expect(unknownNameMatches).toBeDefined();
+      expect(unknownNameMatches!.length).toBeGreaterThan(0);
+
+      // Should not create individual series for each unknown name
+      for (const name of unknownNames) {
+        expect(text).not.toContain(`contract_error_name="${name}"`);
+      }
     });
   });
 });

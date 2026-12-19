@@ -7,6 +7,8 @@
 export interface DataProvenance {
   source: string;
   fetched_at: number;
+  /** Provider observation time, absent when it cannot be verified. */
+  observed_at?: number;
   payload_hash: string;
   external_ref?: string;
 }
@@ -59,7 +61,7 @@ export interface SatelliteDataProvider {
   fetch(
     projectId: number,
     polygon?: [number, number][],
-    credentials?: ProjectCredentials
+    credentials?: ProjectCredentials,
   ): Promise<SatelliteReading>;
   healthCheck?(): Promise<boolean>;
 }
