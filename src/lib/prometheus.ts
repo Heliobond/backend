@@ -133,8 +133,8 @@ export const oracleSubmitLatency = new client.Histogram({
 // into the time series.
 export const frontendErrorsTotal = new client.Counter({
   name: "frontend_errors_total",
-  help: "Frontend error reports by kind and decoded Soroban contract error name",
-  labelNames: ["kind", "contract_error_name"] as const,
+  help: "Frontend error reports by kind, contract source, and decoded Soroban contract error name",
+  labelNames: ["kind", "contract_source", "contract_error_name"] as const,
   registers: [register],
 });
 
@@ -145,11 +145,25 @@ export const frontendTelemetryRejectionsTotal = new client.Counter({
   registers: [register],
 });
 
+// CLS is unitless (typically 0–1+), so it needs much finer buckets than the
+// millisecond-based vitals (LCP, INP, FCP, TTFB, FID). Using the same 50ms+
+// buckets collapsed nearly all CLS observations into the first bucket (#1015).
+export const CLS_BUCKETS = [0.01, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.5, 0.75, 1.0];
+export const WEB_VITAL_MS_BUCKETS = [50, 100, 200, 500, 1000, 2000, 3000, 5000, 10000, 30000];
+
+export const frontendWebVitalCls = new client.Histogram({
+  name: "frontend_web_vital_cls",
+  help: "Frontend CLS measurements (unitless score)",
+  labelNames: ["rating"] as const,
+  buckets: CLS_BUCKETS,
+  registers: [register],
+});
+
 export const frontendWebVital = new client.Histogram({
   name: "frontend_web_vital",
-  help: "Frontend Web Vitals measurements by metric name and rating",
+  help: "Frontend Web Vitals measurements (milliseconds) by metric name and rating",
   labelNames: ["name", "rating"] as const,
-  buckets: [50, 100, 200, 500, 1000, 2000, 3000, 5000, 10000, 30000],
+  buckets: WEB_VITAL_MS_BUCKETS,
   registers: [register],
 });
 

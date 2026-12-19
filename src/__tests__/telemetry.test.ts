@@ -188,6 +188,36 @@ describe("POST /v1/telemetry (#770)", () => {
       expect(text).toContain('contract_error_name="UpdateTooFrequent"');
     });
 
+    it("decodes overlapping codes using the reported contract source", async () => {
+      for (const contractSource of ["registry", "vault"]) {
+        await request(app)
+          .post("/v1/telemetry")
+          .send({
+            kind: "contract",
+            message: "contract error",
+            contractSource,
+            contractErrorCode: 2,
+            contractErrorName: "Paused",
+          })
+          .expect(204);
+      }
+      const metrics = await metricsText(app);
+      expect(metrics).toContain(
+        'contract_error_name="UpdateTooFrequent",contract_source="registry"',
+      );
+      expect(metrics).toContain('contract_error_name="Unauthorized",contract_source="vault"');
+    });
+
+    it("records CLS in unitless buckets", async () => {
+      await request(app)
+        .post("/v1/telemetry")
+        .send({ name: "CLS", value: 0.12, rating: "needs-improvement" })
+        .expect(204);
+      const metrics = await metricsText(app);
+      expect(metrics).toMatch(/frontend_web_vital_cls_bucket\{[^}]*le="0\.15"[^}]*\} 1/);
+      expect(metrics).not.toContain('name="CLS"');
+    });
+
     it('uses contract_error_name="none" when no contract error is present', async () => {
       await request(app)
         .post("/v1/telemetry")
@@ -310,6 +340,17 @@ describe("telemetry helpers (#770)", () => {
       expect(isWebVitalReport({ name: "NOPE", value: 1, rating: "good" })).toBe(false);
       expect(isWebVitalReport({ name: "LCP", value: 1, rating: "great" })).toBe(false);
       expect(isWebVitalReport({ name: "LCP", value: -1, rating: "good" })).toBe(false);
+    });
+
+    it.each([
+      { id: "x".repeat(65) },
+      { delta: -1 },
+      { delta: Infinity },
+      { navigationType: "bad type" },
+      { timestamp: 0 },
+      { timestamp: 4_102_444_800_001 },
+    ])("rejects unbounded optional Web Vital fields %o", (fields) => {
+      expect(isWebVitalReport({ name: "CLS", value: 0, rating: "good", ...fields })).toBe(false);
     });
 
     it("classifies errors before web vitals", () => {
