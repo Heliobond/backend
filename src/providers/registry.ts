@@ -24,25 +24,26 @@ const satelliteProviders: SatelliteDataProvider[] = [
   new SimulatorSatelliteProvider(), // Only simulator for now (Sentinel-2 can be added)
 ];
 
-const credentialsStore = new Map<number, ProjectCredentials>();
+const credentialsStore = new Map<number, ProjectCredentials | null>();
 
 export function setProjectCredentials(projectId: number, creds: ProjectCredentials): void {
   credentialsStore.set(projectId, creds);
 }
 
 export function getProjectCredentials(projectId: number): ProjectCredentials | undefined {
-  if (credentialsStore.has(projectId)) {
-    const stored = credentialsStore.get(projectId) as ProjectCredentials & { _noFallback?: boolean };
-    // Explicit fallback-disabled sentinel — return undefined without env lookup.
-    if (stored._noFallback) return undefined;
-    return stored;
-  }
+  const stored = credentialsStore.get(projectId);
+  if (stored !== undefined) return stored ?? undefined;
   const envKey = process.env[`SOLAR_API_KEY_${projectId}`] || process.env.SOLAR_API_KEY;
   if (envKey) {
     return {
       project_id: projectId,
       api_key: envKey,
-      metadata: { site_id: process.env[`SOLAR_SITE_ID_${projectId}`] || process.env.SOLAR_SITE_ID || String(projectId) },
+      metadata: {
+        site_id:
+          process.env[`SOLAR_SITE_ID_${projectId}`] ||
+          process.env.SOLAR_SITE_ID ||
+          String(projectId),
+      },
     };
   }
   return undefined;
@@ -59,11 +60,8 @@ export function clearProjectCredentials(): void {
  * unless `disableFallback` is true — in which case env-based defaults are also skipped.
  */
 export function deleteProjectCredentials(projectId: number, disableFallback = false): void {
-  credentialsStore.delete(projectId);
-  if (disableFallback) {
-    // Store a sentinel that explicitly opts out of env fallback for this project.
-    credentialsStore.set(projectId, { project_id: projectId, api_key: "", _noFallback: true } as ProjectCredentials & { _noFallback: boolean });
-  }
+  if (disableFallback) credentialsStore.set(projectId, null);
+  else credentialsStore.delete(projectId);
 }
 
 const healthMap = new Map<string, ProviderHealth>();
