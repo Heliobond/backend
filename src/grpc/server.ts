@@ -149,9 +149,11 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
     closed = true;
     clearTimeout(snapshotTimeout);
     bufferedUpdates.length = 0;
+    pendingWhileDrained.length = 0;
     scoreEvents.off(SCORE_UPDATE_EVENT, listener);
     call.off("cancelled", cleanup);
     call.off("close", cleanup);
+    call.off("drain", flushPending);
   };
 
   const fail = (code: grpc.status, details: string) => {
@@ -163,8 +165,32 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
 
   const writeUpdate = (update: ScoreUpdate) => {
     const details = getProjectDetails(update.project_id);
-    call.write(includeSnapshot ? { ...details, ...update } : details);
+    const canWrite = call.write(includeSnapshot ? { ...details, ...update } : details);
+    // Issue #1025: Honor backpressure — if write() returns false the consumer is
+    // slow. Queue the update and wait for 'drain' before writing more.
+    if (!canWrite) {
+      draining = true;
+      pendingWhileDrained.push(update);
+    }
   };
+
+  let draining = false;
+  const pendingWhileDrained: ScoreUpdate[] = [];
+
+  const flushPending = () => {
+    draining = false;
+    while (pendingWhileDrained.length > 0 && !closed) {
+      const next = pendingWhileDrained.shift()!;
+      const details = getProjectDetails(next.project_id);
+      const canWrite = call.write(includeSnapshot ? { ...details, ...next } : details);
+      if (!canWrite) {
+        draining = true;
+        return; // wait for next drain event
+      }
+    }
+  };
+
+  call.on("drain", flushPending);
 
   const listener = (update: ScoreUpdate) => {
     if (closed) return;
@@ -177,6 +203,16 @@ function streamProjectScores(call: grpc.ServerWritableStream<any, any>) {
         return;
       }
       bufferedUpdates.push(update);
+      return;
+    }
+
+    // Issue #1025: If the stream is draining, queue the update (bounded).
+    if (draining) {
+      if (pendingWhileDrained.length >= MAX_BUFFERED_SNAPSHOT_UPDATES) {
+        fail(grpc.status.RESOURCE_EXHAUSTED, "Stream consumer too slow; score update queue full");
+        return;
+      }
+      pendingWhileDrained.push(update);
       return;
     }
 

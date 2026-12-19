@@ -7,6 +7,10 @@
 export interface DataProvenance {
   source: string;
   fetched_at: number;
+  /** Provider observation time when present. Equals fetched_at when the provider
+   * does not report its own measurement timestamp. Compare with fetched_at to
+   * detect stale measurements. */
+  observed_at?: number;
   payload_hash: string;
   external_ref?: string;
 }
