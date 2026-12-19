@@ -14,6 +14,12 @@ import {
   parseByteSize,
   redactPiiString,
   scrubPii,
+  normalizeErrorKind,
+  normalizeContractErrorName,
+  normalizeNavigationType,
+  KNOWN_ERROR_KINDS,
+  KNOWN_CONTRACT_ERROR_NAMES,
+  KNOWN_NAVIGATION_TYPES,
 } from "../lib/telemetry";
 
 // A syntactically valid-looking Stellar ed25519 address (G + 55 base32 chars).
@@ -312,13 +318,6 @@ describe("telemetry helpers (#770)", () => {
   });
 
   describe("label normalization (#issue-3)", () => {
-    const {
-      normalizeErrorKind,
-      normalizeContractErrorName,
-      KNOWN_ERROR_KINDS,
-      KNOWN_CONTRACT_ERROR_NAMES,
-    } = require("../lib/telemetry");
-
     describe("normalizeErrorKind", () => {
       it("returns known kinds unchanged", () => {
         for (const kind of KNOWN_ERROR_KINDS) {
@@ -397,8 +396,6 @@ describe("telemetry helpers (#770)", () => {
   });
 
   describe("navigation type normalization (#issue-4)", () => {
-    const { normalizeNavigationType, KNOWN_NAVIGATION_TYPES } = require("../lib/telemetry");
-
     it('returns "unknown" for undefined', () => {
       expect(normalizeNavigationType(undefined)).toBe("unknown");
     });
