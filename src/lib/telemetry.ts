@@ -22,6 +22,14 @@ export const TELEMETRY_PATHS = ["/v1/telemetry", "/api/telemetry"];
 
 // ── Schemas ─────────────────────────────────────────────────────────────────
 
+/**
+ * Contract sources accepted in an `ErrorReport`. The registry and vault share
+ * overlapping numeric code spaces, so the source is required for unambiguous
+ * canonical classification (#1014).
+ */
+export const CONTRACT_SOURCES = ["registry", "vault", "unknown"] as const;
+export type ContractSource = (typeof CONTRACT_SOURCES)[number];
+
 /** A frontend runtime/Soroban error report. */
 export interface ErrorReport {
   /** Discriminator + metric label, e.g. `runtime`, `unhandledrejection`, `contract`. */
@@ -38,6 +46,12 @@ export interface ErrorReport {
   contractErrorCode?: number | string;
   /** Optional Soroban contract error name, used as a metric label. */
   contractErrorName?: string;
+  /**
+   * Optional contract source discriminator. Distinguishes registry vs vault
+   * error code spaces so equal numeric codes map to the correct canonical name.
+   * Missing or unrecognised values fall back to `"unknown"` (#1014).
+   */
+  contractSource?: ContractSource;
   /** Optional epoch-ms timestamp from the client. */
   timestamp?: number;
 }
@@ -50,13 +64,26 @@ export interface WebVitalReport {
   value: number;
   /** Rating buckets reported by web-vitals. */
   rating: WebVitalRating;
-  /** Optional measurement id. */
+  /**
+   * Optional measurement id assigned by the web-vitals library.
+   * Bounded to prevent unbounded-cardinality label injection (#1016).
+   */
   id?: string;
-  /** Optional delta since the previous report. */
+  /**
+   * Optional delta since the previous report (ms, or unitless for CLS).
+   * Must be finite and non-negative (#1016).
+   */
   delta?: number;
-  /** Optional navigation type. */
+  /**
+   * Optional navigation type, e.g. `navigate`, `reload`, `back-forward`.
+   * Validated as a safe label (#1016).
+   */
   navigationType?: string;
-  /** Optional epoch-ms timestamp from the client. */
+  /**
+   * Optional epoch-ms timestamp from the client.
+   * Clamped to a sane range: must be a positive integer no larger than
+   * ~year 2100 so stale or spoofed clocks yield a 400 (#1016).
+   */
   timestamp?: number;
 }
 
@@ -76,6 +103,10 @@ const MAX_STACK_LENGTH = 16384;
 const MAX_URL_LENGTH = 2048;
 const MAX_USER_AGENT_LENGTH = 1024;
 const MAX_LABEL_LENGTH = 64;
+const MAX_WEB_VITAL_ID_LENGTH = 64;
+// epoch-ms bounds: Jan 2000 … Jan 2100 — rejects obviously wrong client clocks.
+const MIN_TIMESTAMP_MS = 946_684_800_000;
+const MAX_TIMESTAMP_MS = 4_102_444_800_000;
 
 /** Safe metric/label vocabulary: bounded length and no whitespace or control chars. */
 const SAFE_LABEL_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
@@ -139,6 +170,34 @@ function isOptionalFiniteNumber(value: unknown): boolean {
   return value === undefined || (typeof value === "number" && Number.isFinite(value));
 }
 
+/** Accepts an epoch-ms timestamp within the MIN/MAX bounds above. */
+function isOptionalBoundedTimestamp(value: unknown): boolean {
+  if (value === undefined) return true;
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= MIN_TIMESTAMP_MS &&
+    value <= MAX_TIMESTAMP_MS
+  );
+}
+
+/** Accepts a finite, non-negative numeric delta. */
+function isOptionalNonNegativeFinite(value: unknown): boolean {
+  return (
+    value === undefined ||
+    (typeof value === "number" && Number.isFinite(value) && value >= 0)
+  );
+}
+
+/** Accepts a string that passes the SAFE_LABEL_RE (same as isSafeLabel). */
+function isOptionalSafeLabel(value: unknown): boolean {
+  return value === undefined || isSafeLabel(value);
+}
+
+function isContractSource(value: unknown): value is ContractSource {
+  return value === undefined || (CONTRACT_SOURCES as readonly string[]).includes(value as string);
+}
+
 function isContractErrorCode(value: unknown): boolean {
   if (value === undefined) return true;
   if (typeof value === "number") return Number.isInteger(value) && value >= 0;
@@ -158,7 +217,9 @@ export function isErrorReport(value: unknown): value is ErrorReport {
   if (!isOptionalBoundedString(value.userAgent, MAX_USER_AGENT_LENGTH)) return false;
   if (value.contractErrorName !== undefined && !isSafeLabel(value.contractErrorName)) return false;
   if (!isContractErrorCode(value.contractErrorCode)) return false;
-  if (!isOptionalFiniteNumber(value.timestamp)) return false;
+  // contractSource must be one of the allowed values when present (#1014).
+  if (!isContractSource(value.contractSource)) return false;
+  if (!isOptionalBoundedTimestamp(value.timestamp)) return false;
   return true;
 }
 
@@ -172,10 +233,16 @@ export function isWebVitalReport(value: unknown): value is WebVitalReport {
   }
   if (typeof value.rating !== "string") return false;
   if (!WEB_VITAL_RATINGS.includes(value.rating as WebVitalRating)) return false;
-  if (value.id !== undefined && typeof value.id !== "string") return false;
-  if (!isOptionalFiniteNumber(value.delta)) return false;
-  if (value.navigationType !== undefined && typeof value.navigationType !== "string") return false;
-  if (!isOptionalFiniteNumber(value.timestamp)) return false;
+  // id: bounded safe label — prevents unbounded cardinality (#1016).
+  if (value.id !== undefined && (typeof value.id !== "string" || value.id.length > MAX_WEB_VITAL_ID_LENGTH)) {
+    return false;
+  }
+  // delta: finite and non-negative (#1016).
+  if (!isOptionalNonNegativeFinite(value.delta)) return false;
+  // navigationType: safe label characters only (#1016).
+  if (!isOptionalSafeLabel(value.navigationType)) return false;
+  // timestamp: bounded epoch-ms range (#1016).
+  if (!isOptionalBoundedTimestamp(value.timestamp)) return false;
   return true;
 }
 
@@ -222,6 +289,7 @@ export function forwardTelemetryToOtlp(classified: TelemetryReport): void {
           "telemetry.type": "error",
           "telemetry.kind": classified.report.kind,
           "telemetry.contract_error_name": classified.report.contractErrorName ?? "none",
+          "telemetry.contract_source": classified.report.contractSource ?? "unknown",
         }
       : {
           "telemetry.type": "web-vital",
