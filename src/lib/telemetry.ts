@@ -1,3 +1,4 @@
+import { lookupContractError } from "./contractErrors";
 /**
  * Frontend telemetry ingest (#770).
  *
@@ -98,6 +99,52 @@ export const WEB_VITAL_NAMES = ["CLS", "FCP", "INP", "LCP", "TTFB", "FID"] as co
 /** Ratings accepted as the `rating` label. */
 export const WEB_VITAL_RATINGS: readonly WebVitalRating[] = ["good", "needs-improvement", "poor"];
 
+/**
+ * Known frontend error kinds accepted as the `kind` label.
+ * Unknown kinds are mapped to "unknown" to bound Prometheus series.
+ */
+export const KNOWN_ERROR_KINDS = [
+  "runtime",
+  "unhandledrejection",
+  "promiserejection",
+  "contract",
+  "network",
+  "react",
+  "validation",
+] as const;
+
+/**
+ * Known Soroban contract error names from the registry and vault error tables.
+ * Unknown contract error names are mapped to "unknown" to bound Prometheus series.
+ */
+export const KNOWN_CONTRACT_ERROR_NAMES = [
+  // Registry errors
+  "NotWhitelisted",
+  "UpdateTooFrequent",
+  "ProjectArchived",
+  "Paused",
+  "ProjectNotFound",
+  "ScoresOutOfRange",
+  // Vault errors
+  "VaultPaused",
+  "Unauthorized",
+  "InsufficientBalance",
+] as const;
+
+/**
+ * Known navigation types from the Navigation Timing API and Performance API.
+ * Unknown types are mapped to "unknown" to bound OTLP span attributes.
+ * See: https://www.w3.org/TR/navigation-timing-2/#sec-performance-navigation-types
+ */
+export const KNOWN_NAVIGATION_TYPES = [
+  "navigate",
+  "reload",
+  "back_forward",
+  "back-forward", // Alternative format used by some implementations
+  "prerender",
+  "restore",
+] as const;
+
 const MAX_MESSAGE_LENGTH = 8192;
 const MAX_STACK_LENGTH = 16384;
 const MAX_URL_LENGTH = 2048;
@@ -175,7 +222,7 @@ function isOptionalBoundedTimestamp(value: unknown): boolean {
   if (value === undefined) return true;
   return (
     typeof value === "number" &&
-    Number.isFinite(value) &&
+    Number.isInteger(value) &&
     value >= MIN_TIMESTAMP_MS &&
     value <= MAX_TIMESTAMP_MS
   );
@@ -183,10 +230,7 @@ function isOptionalBoundedTimestamp(value: unknown): boolean {
 
 /** Accepts a finite, non-negative numeric delta. */
 function isOptionalNonNegativeFinite(value: unknown): boolean {
-  return (
-    value === undefined ||
-    (typeof value === "number" && Number.isFinite(value) && value >= 0)
-  );
+  return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0);
 }
 
 /** Accepts a string that passes the SAFE_LABEL_RE (same as isSafeLabel). */
@@ -194,7 +238,7 @@ function isOptionalSafeLabel(value: unknown): boolean {
   return value === undefined || isSafeLabel(value);
 }
 
-function isContractSource(value: unknown): value is ContractSource {
+function isContractSource(value: unknown): value is ContractSource | undefined {
   return value === undefined || (CONTRACT_SOURCES as readonly string[]).includes(value as string);
 }
 
@@ -219,7 +263,7 @@ export function isErrorReport(value: unknown): value is ErrorReport {
   if (!isContractErrorCode(value.contractErrorCode)) return false;
   // contractSource must be one of the allowed values when present (#1014).
   if (!isContractSource(value.contractSource)) return false;
-  if (!isOptionalBoundedTimestamp(value.timestamp)) return false;
+  if (!isOptionalFiniteNumber(value.timestamp)) return false;
   return true;
 }
 
@@ -234,7 +278,10 @@ export function isWebVitalReport(value: unknown): value is WebVitalReport {
   if (typeof value.rating !== "string") return false;
   if (!WEB_VITAL_RATINGS.includes(value.rating as WebVitalRating)) return false;
   // id: bounded safe label — prevents unbounded cardinality (#1016).
-  if (value.id !== undefined && (typeof value.id !== "string" || value.id.length > MAX_WEB_VITAL_ID_LENGTH)) {
+  if (
+    value.id !== undefined &&
+    (typeof value.id !== "string" || value.id.length > MAX_WEB_VITAL_ID_LENGTH)
+  ) {
     return false;
   }
   // delta: finite and non-negative (#1016).
@@ -255,6 +302,56 @@ export function classifyTelemetryReport(value: unknown): TelemetryReport | null 
   if (isErrorReport(value)) return { type: "error", report: value };
   if (isWebVitalReport(value)) return { type: "web-vital", report: value };
   return null;
+}
+
+/**
+ * Normalize error kind to a known value or "unknown".
+ * Bounds the Prometheus series vocabulary for the `kind` label.
+ */
+export function normalizeErrorKind(kind: string): string {
+  if ((KNOWN_ERROR_KINDS as readonly string[]).includes(kind)) {
+    return kind;
+  }
+  return "unknown";
+}
+
+/**
+ * Normalize contract error name to a known value, "none", or "unknown".
+ * Bounds the Prometheus series vocabulary for the `contract_error_name` label.
+ */
+export function classifyContractErrorName(report: ErrorReport): string {
+  const source = report.contractSource;
+  if (source && source !== "unknown" && report.contractErrorCode !== undefined) {
+    return normalizeContractErrorName(
+      lookupContractError(source, Number(report.contractErrorCode)).name,
+    );
+  }
+  return normalizeContractErrorName(report.contractErrorName);
+}
+
+export function normalizeContractErrorName(name: string | undefined): string {
+  if (name === undefined) {
+    return "none";
+  }
+  if ((KNOWN_CONTRACT_ERROR_NAMES as readonly string[]).includes(name)) {
+    return name;
+  }
+  return "unknown";
+}
+
+/**
+ * Normalize navigation type to a known value or "unknown".
+ * Bounds the OTLP span attribute vocabulary for Web Vitals navigation context.
+ * Note: This does NOT affect Prometheus metrics; it only enriches traced spans.
+ */
+export function normalizeNavigationType(navigationType: string | undefined): string {
+  if (navigationType === undefined) {
+    return "unknown";
+  }
+  if ((KNOWN_NAVIGATION_TYPES as readonly string[]).includes(navigationType)) {
+    return navigationType;
+  }
+  return "unknown";
 }
 
 // ── Body size ───────────────────────────────────────────────────────────────
@@ -287,8 +384,8 @@ export function forwardTelemetryToOtlp(classified: TelemetryReport): void {
     classified.type === "error"
       ? {
           "telemetry.type": "error",
-          "telemetry.kind": classified.report.kind,
-          "telemetry.contract_error_name": classified.report.contractErrorName ?? "none",
+          "telemetry.kind": normalizeErrorKind(classified.report.kind),
+          "telemetry.contract_error_name": classifyContractErrorName(classified.report),
           "telemetry.contract_source": classified.report.contractSource ?? "unknown",
         }
       : {
@@ -296,6 +393,7 @@ export function forwardTelemetryToOtlp(classified: TelemetryReport): void {
           "telemetry.name": classified.report.name,
           "telemetry.rating": classified.report.rating,
           "telemetry.value": classified.report.value,
+          "telemetry.navigation_type": normalizeNavigationType(classified.report.navigationType),
         };
 
   const span = tracer.startSpan("frontend.telemetry", { attributes });

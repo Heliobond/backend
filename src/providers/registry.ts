@@ -24,22 +24,26 @@ const satelliteProviders: SatelliteDataProvider[] = [
   new SimulatorSatelliteProvider(), // Only simulator for now (Sentinel-2 can be added)
 ];
 
-const credentialsStore = new Map<number, ProjectCredentials>();
+const credentialsStore = new Map<number, ProjectCredentials | null>();
 
 export function setProjectCredentials(projectId: number, creds: ProjectCredentials): void {
   credentialsStore.set(projectId, creds);
 }
 
 export function getProjectCredentials(projectId: number): ProjectCredentials | undefined {
-  if (credentialsStore.has(projectId)) {
-    return credentialsStore.get(projectId);
-  }
+  const stored = credentialsStore.get(projectId);
+  if (stored !== undefined) return stored ?? undefined;
   const envKey = process.env[`SOLAR_API_KEY_${projectId}`] || process.env.SOLAR_API_KEY;
   if (envKey) {
     return {
       project_id: projectId,
       api_key: envKey,
-      metadata: { site_id: process.env[`SOLAR_SITE_ID_${projectId}`] || process.env.SOLAR_SITE_ID || String(projectId) },
+      metadata: {
+        site_id:
+          process.env[`SOLAR_SITE_ID_${projectId}`] ||
+          process.env.SOLAR_SITE_ID ||
+          String(projectId),
+      },
     };
   }
   return undefined;
@@ -47,6 +51,17 @@ export function getProjectCredentials(projectId: number): ProjectCredentials | u
 
 export function clearProjectCredentials(): void {
   credentialsStore.clear();
+}
+
+/**
+ * Remove credentials for a single project (issue #1024).
+ * Leaves all other projects' credentials intact.
+ * After removal, the registry falls back to environment variables for that project,
+ * unless `disableFallback` is true — in which case env-based defaults are also skipped.
+ */
+export function deleteProjectCredentials(projectId: number, disableFallback = false): void {
+  if (disableFallback) credentialsStore.set(projectId, null);
+  else credentialsStore.delete(projectId);
 }
 
 const healthMap = new Map<string, ProviderHealth>();

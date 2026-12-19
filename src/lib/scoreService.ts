@@ -1,4 +1,6 @@
 import { getSolarData } from "./iot";
+import { fetchSolarData, getProjectCredentials } from "../providers/registry";
+import type { SolarReading } from "../providers/types";
 import { fetchSatelliteWithFallback } from "./satellite-sources";
 import { computeScores } from "./scoring";
 import { detectAnomalies } from "./anomaly";
@@ -32,6 +34,25 @@ export function maxReadingAgeMs(): number {
 function readingAgeMs(timestamp: unknown): number | null {
   if (typeof timestamp !== "number" || !Number.isFinite(timestamp)) return null;
   return Date.now() - timestamp;
+}
+
+/** Configured projects require a current observation from a real solar provider. */
+export async function getConfiguredSolarScoreInput(
+  projectId: number,
+): Promise<{ reading: SolarReading } | { reason: string } | undefined> {
+  const credentials = getProjectCredentials(projectId);
+  if (!credentials) return undefined;
+
+  const reading = await fetchSolarData(projectId, credentials);
+  const { source, observed_at, fetched_at } = reading.provenance;
+  if (source === "simulator") return { reason: "configured solar provider is unavailable" };
+
+  const age = readingAgeMs(observed_at);
+  if (observed_at === undefined || age === null || observed_at > fetched_at) {
+    return { reason: "solar observation time is unavailable or invalid" };
+  }
+  if (age > maxReadingAgeMs()) return { reason: `stale solar reading (age ${age}ms)` };
+  return { reading };
 }
 
 export interface ScoreUpdateSuccess {
@@ -92,7 +113,11 @@ export async function updateScoreForProject(projectId: number): Promise<ScoreUpd
   }
 
   try {
-    const solar = getSolarData(projectId);
+    const providerInput = await getConfiguredSolarScoreInput(projectId);
+    if (providerInput && "reason" in providerInput) {
+      return { status: "skipped", projectId, reason: providerInput.reason };
+    }
+    const solar = providerInput?.reading ?? getSolarData(projectId);
     const satellite = await fetchSatelliteWithFallback(projectId);
 
     // ── Freshness gate: never push a score built on stale/degraded inputs ──

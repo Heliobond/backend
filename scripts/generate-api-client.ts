@@ -5,44 +5,42 @@
  * Usage: bun run api-client:generate
  */
 
-import { mkdirSync, writeFileSync, existsSync, rmSync, readFileSync, cpSync, renameSync } from "node:fs";
+import {
+  mkdirSync,
+  writeFileSync,
+  existsSync,
+  rmSync,
+  readFileSync,
+  mkdtempSync,
+  renameSync,
+} from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { execSync } from "node:child_process";
-import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const projectRoot = resolve(__dirname, "..");
 const specPath = resolve(projectRoot, "openapi.json");
 const clientPackageRoot = resolve(projectRoot, "packages/api-client");
-const clientSrcDir = resolve(clientPackageRoot, "src");
-const clientTypesPath = resolve(clientSrcDir, "types.ts");
-const clientIndexPath = resolve(clientSrcDir, "index.ts");
-const clientPackageJsonPath = resolve(clientPackageRoot, "package.json");
-const clientTsconfigPath = resolve(clientPackageRoot, "tsconfig.json");
-
-function runCommand(cmd: string, cwd: string = projectRoot): void {
-  console.log(`🔧 Running: ${cmd}`);
-  try {
-    execSync(cmd, { cwd, stdio: "inherit" });
-  } catch (error) {
-    console.error(`❌ Command failed: ${cmd}`);
-    throw error;
-  }
+function runCommand(args: string[]): void {
+  execFileSync("bunx", ["--no-install", ...args], { cwd: projectRoot, stdio: "inherit" });
 }
 
 function main(): void {
-  // Work inside a temporary directory so a failure mid-generation never leaves
-  // the committed client package in a partial or deleted state (#1031).
-  const tmpRoot = resolve(tmpdir(), `heliobond-api-client-${Date.now()}`);
+  mkdirSync(dirname(clientPackageRoot), { recursive: true });
+  const staging = mkdtempSync(resolve(dirname(clientPackageRoot), ".api-client-"));
+  const tmpRoot = resolve(staging, "next");
+  const backup = resolve(staging, "previous");
   const tmpSrcDir = resolve(tmpRoot, "src");
+  const lock = resolve(dirname(clientPackageRoot), ".api-client-publish-lock");
 
   try {
     // Ensure the spec exists
     if (!existsSync(specPath)) {
       console.error("❌ openapi.json not found. Run 'npm run openapi:export' first.");
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
 
     // Build the entire client package in a temporary directory.
@@ -56,7 +54,7 @@ function main(): void {
 
     // Generate TypeScript types using openapi-typescript
     console.log("🔄 Generating TypeScript types...");
-    runCommand(`bunx openapi-typescript ${specPath} -o ${tmpTypesPath}`, projectRoot);
+    runCommand(["openapi-typescript", specPath, "-o", tmpTypesPath]);
 
     // Create the main index.ts that exports the client
     const indexContent = `/**
@@ -224,25 +222,32 @@ The client version follows the backend's OpenAPI spec version (info.version).
 
     writeFileSync(resolve(tmpRoot, "README.md"), readme, "utf-8");
 
-    // Format in the temp dir so the diff is clean before we touch the real package.
-    runCommand(`bunx prettier --write "${tmpSrcDir}/*.ts"`, projectRoot);
+    runCommand(["prettier", "--write", tmpTypesPath, tmpIndexPath]);
 
-    // All steps succeeded — atomically replace the committed client package.
-    // A previous partial run or clean checkout may not have the directory at all.
-    if (existsSync(clientPackageRoot)) {
-      rmSync(clientPackageRoot, { recursive: true, force: true });
+    // Stage on the same filesystem and serialize publication. If the second
+    // rename fails, restore the previous package before releasing the lock.
+    mkdirSync(lock);
+    try {
+      if (existsSync(clientPackageRoot)) renameSync(clientPackageRoot, backup);
+      try {
+        renameSync(tmpRoot, clientPackageRoot);
+      } catch (error) {
+        if (existsSync(backup)) renameSync(backup, clientPackageRoot);
+        throw error;
+      }
+      rmSync(backup, { recursive: true, force: true });
+    } finally {
+      rmSync(lock, { recursive: true });
     }
-    // cpSync is safe across devices (rename is not); the temp dir may be on /tmp.
-    cpSync(tmpRoot, clientPackageRoot, { recursive: true });
-    rmSync(tmpRoot, { recursive: true, force: true });
 
     console.log("✅ API client package generated at packages/api-client");
     console.log("📝 Next: bun run api-client:build");
   } catch (error) {
-    // Leave tmpRoot in place for diagnosis; it is on the OS temp path and will
-    // be cleaned up on reboot.  The committed client package is untouched.
     console.error("❌ Failed to generate API client:", error);
-    process.exit(1);
+    process.exitCode = 1;
+  } finally {
+    if (!existsSync(backup)) rmSync(staging, { recursive: true, force: true });
+    else console.error(`Previous API client preserved at ${backup}`);
   }
 }
 
