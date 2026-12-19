@@ -40,7 +40,7 @@ describe("event persistence", () => {
     const [sql, params] = query.mock.calls[0];
     const placeholders = [...sql.matchAll(/\$(\d+)/g)].map((m) => Number(m[1]));
     expect(placeholders).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
-    expect(params).toEqual([42, "tx1", 0, "deposit", ADDRESS, 100, 7, expect.any(Number)]);
+    expect(params).toEqual([42, "tx1", 0, "deposit", ADDRESS, "100", "7", expect.any(Number)]);
     expect(sql).toContain("ON CONFLICT (tx_hash, event_index) DO NOTHING");
   });
 
@@ -65,7 +65,31 @@ describe("event persistence", () => {
       }),
     };
     await (indexer as any).processTransaction(client, "tx3", 9);
-    expect(query.mock.calls[0][1].slice(5, 7)).toEqual([55, 0]);
+    expect(query.mock.calls[0][1].slice(5, 7)).toEqual(["55", "0"]);
+  });
+
+  it("preserves digits above the safe integer limit in the persisted activity", async () => {
+    const exact = "170141183460469231731687303715884105727";
+    const client = txWith("deposit", { amount: exact, shares: exact });
+    await (indexer as any).processTransaction(client, "large", 9);
+    const [, params] = query.mock.calls[0];
+    expect(params.slice(5, 7)).toEqual([exact, exact]);
+    query.mockResolvedValueOnce({
+      rows: [
+        {
+          ledger: 9,
+          tx_hash: "large",
+          event_index: 0,
+          type: "deposit",
+          address: ADDRESS,
+          usdc: params[5],
+          shares: params[6],
+          ts: 77,
+        },
+      ],
+    });
+    const page = await indexer.getActivity(ADDRESS, null, 1);
+    expect(page.events[0]).toMatchObject({ usdc: exact, shares: exact });
   });
 
   it("does not touch the database when persistence is disabled", async () => {
@@ -161,7 +185,9 @@ describe("getPendingWithdrawals()", () => {
       ],
     });
     expect(await indexer.getPendingWithdrawals(` ${ADDRESS} `, null, 10)).toEqual({
-      withdrawals: [{ ledger: 9, tx_hash: "q1", address: ADDRESS, usdc: 12.5, shares: 5, ts: 77 }],
+      withdrawals: [
+        { ledger: 9, tx_hash: "q1", address: ADDRESS, usdc: "12.5", shares: "5", ts: 77 },
+      ],
       next_cursor: null,
     });
     const [sql, params] = query.mock.calls[0];
@@ -200,7 +226,7 @@ describe("getPendingWithdrawals()", () => {
       ],
     });
     const first = await indexer.getPendingWithdrawals(ADDRESS, null, 1);
-    expect(first.withdrawals.map((item) => item.usdc)).toEqual([12]);
+    expect(first.withdrawals.map((item) => item.usdc)).toEqual(["12"]);
     expect(first.next_cursor).not.toBeNull();
 
     query.mockResolvedValueOnce({
@@ -217,7 +243,7 @@ describe("getPendingWithdrawals()", () => {
       ],
     });
     const second = await indexer.getPendingWithdrawals(ADDRESS, first.next_cursor, 1);
-    expect(second.withdrawals.map((item) => item.usdc)).toEqual([10]);
+    expect(second.withdrawals.map((item) => item.usdc)).toEqual(["10"]);
     expect(second.next_cursor).toBeNull();
     expect(query.mock.calls[1][1]).toEqual([ADDRESS, 78, "q1", 2, 2]);
     expect(query.mock.calls[1][0]).toContain(

@@ -222,14 +222,21 @@ Body size is bounded by `TELEMETRY_BODY_SIZE_LIMIT` (default `64kb`) for
 
 | Field               | Type             | Required | Notes                                                        |
 | :------------------ | :--------------- | :------- | :----------------------------------------------------------- |
-| `kind`              | string           | Yes      | Metric label; `[A-Za-z0-9_.:-]{1,64}`                        |
+| `kind`              | string           | Yes      | Error type; `[A-Za-z0-9_.:-]{1,64}`; unknown values map to `"unknown"` for bounded metrics |
 | `message`           | string           | Yes      | 1–8192 chars; PII-scrubbed before use                        |
 | `stack`             | string           | No       | Up to 16384 chars                                            |
 | `url`               | string           | No       | Up to 2048 chars                                             |
 | `userAgent`         | string           | No       | Up to 1024 chars                                             |
 | `contractErrorCode` | number \| string | No       | Soroban error code (e.g. `22`)                               |
-| `contractErrorName` | string           | No       | Metric label; `[A-Za-z0-9_.:-]{1,64}`; defaults to `none`     |
+| `contractErrorName` | string           | No       | Contract error name; `[A-Za-z0-9_.:-]{1,64}`; unknown values map to `"unknown"` for bounded metrics; defaults to `"none"` |
 | `timestamp`         | number           | No       | Client epoch-ms                                              |
+
+**Known Error Kinds** (others map to `"unknown"`):
+- `runtime`, `unhandledrejection`, `promiserejection`, `contract`, `network`, `react`, `validation`
+
+**Known Contract Error Names** (others map to `"unknown"`):
+- Registry: `NotWhitelisted`, `UpdateTooFrequent`, `ProjectArchived`, `Paused`, `ProjectNotFound`, `ScoresOutOfRange`
+- Vault: `VaultPaused`, `Unauthorized`, `InsufficientBalance`
 
 **WebVitalReport**
 
@@ -240,8 +247,11 @@ Body size is bounded by `TELEMETRY_BODY_SIZE_LIMIT` (default `64kb`) for
 | `rating`         | string | Yes      | One of `good`, `needs-improvement`, `poor`                        |
 | `id`             | string | No       | Measurement id                                                    |
 | `delta`          | number | No       | Delta since previous report                                       |
-| `navigationType` | string | No       | Navigation type                                                   |
+| `navigationType` | string | No       | Navigation type; unknown values map to `"unknown"` for bounded OTLP spans |
 | `timestamp`      | number | No       | Client epoch-ms                                                   |
+
+**Known Navigation Types** (others map to `"unknown"` in OTLP spans):
+- `navigate`, `reload`, `back_forward`, `back-forward`, `prerender`, `restore`
 
 **Security / PII**
 
@@ -256,6 +266,20 @@ and returns `400`.
 - `frontend_errors_total{kind, contract_error_name}` — counter
 - `frontend_web_vital{name, rating}` — histogram (exposed as
   `frontend_web_vital_bucket`/`_sum`/`_count`)
+
+**OTLP Spans** (when `TELEMETRY_OTLP_ENABLED=true`)
+
+Error reports include attributes:
+- `telemetry.type="error"`
+- `telemetry.kind` (normalized to known kinds or `"unknown"`)
+- `telemetry.contract_error_name` (normalized to known names, `"none"`, or `"unknown"`)
+
+Web Vital reports include attributes:
+- `telemetry.type="web-vital"`
+- `telemetry.name` (metric name: `LCP`, `CLS`, etc.)
+- `telemetry.rating` (`good`, `needs-improvement`, `poor`)
+- `telemetry.value` (numeric measurement)
+- `telemetry.navigation_type` (normalized to known types or `"unknown"`)
 
 **Responses**
 
@@ -583,17 +607,45 @@ Retrieves project descriptive metadata (name, description, location, geographic 
 
 Creates, replaces, or updates project metadata.
 
+**PUT** replaces the entire metadata record. **PATCH** merges fields with existing data.
+
 **Request Body**
 
 ```json
 {
   "name": "Sahara Sol I",
   "description": "Expanded 1.2MW capacity solar array",
-  "location": "North Africa",
-  "coordinates": { "latitude": 27.12, "longitude": 13.18 },
-  "tags": ["solar", "expansion"]
+  "location": {
+    "label": "North Africa",
+    "latitude": 27.12,
+    "longitude": 13.18
+  },
+  "installation_date": "2025-03-01",
+  "custom": {
+    "warranty_years": 25,
+    "certified": true,
+    "inverter": "SMA"
+  }
 }
 ```
+
+**PATCH-only: Deleting Custom Fields**
+
+To remove specific custom field keys, include a `custom_delete` array in your PATCH request:
+
+```json
+{
+  "custom_delete": ["obsolete_field", "old_key"],
+  "custom": {
+    "new_field": "new_value"
+  }
+}
+```
+
+- Deletions are applied before additions/updates
+- Non-existent keys are silently ignored
+- Validation ensures the final result respects field count and size limits
+- Invalid requests (e.g., `custom_delete` not an array) fail atomically
 
 ### `GET /v1/panels` & `GET /v1/panels/:id`
 
@@ -1843,3 +1895,8 @@ Transactions returned by the backend contain raw smart contract calls with `BASE
 
 For full client examples and documentation, see [`docs/CREATOR_ONBOARDING.md`](docs/CREATOR_ONBOARDING.md) and [`src/examples/creatorOnboardingClient.ts`](src/examples/creatorOnboardingClient.ts).
 
+
+
+### Indexed activity amounts
+
+In investor activity and pending withdrawals, `usdc` and `shares` are decimal strings. Clients upgrading from numeric responses should accept both representations during rollout and keep the strings exact for display and arithmetic.

@@ -21,7 +21,7 @@ export interface ApiClientConfig {
    * Custom fetch implementation.
    * Supply a mock or interceptor in tests; omit to use the platform default.
    */
-  fetch?: typeof globalThis.fetch;
+  fetch?: NonNullable<Parameters<typeof createClient>[0]>["fetch"];
 }
 
 /**

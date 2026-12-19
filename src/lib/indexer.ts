@@ -111,10 +111,22 @@ function classifyEventType(name: string): VaultEventType | null {
   return null;
 }
 
+type ExactVaultEvent = Pick<VaultEvent, "type" | "address"> & { amount: string; shares: string };
+
+function toExactAmount(value: unknown): string | null {
+  if (typeof value === "bigint") return String(value);
+  if (typeof value === "number") {
+    return Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER ? String(value) : null;
+  }
+  if (typeof value !== "string") return null;
+  const decimal = value.trim();
+  return /^-?\d+(?:\.\d+)?$/.test(decimal) ? decimal : null;
+}
+
 function parseVaultEvent(
   rawEvent: unknown,
   sourceAccount: string | null,
-): Partial<VaultEvent> | null {
+): ExactVaultEvent | null {
   if (!rawEvent || typeof rawEvent !== "object") return null;
 
   const event = rawEvent as Record<string, unknown>;
@@ -163,8 +175,8 @@ function parseVaultEvent(
       : typeof eventAddress === "string" && eventAddress.trim()
         ? eventAddress.trim()
         : null;
-  const amount = toNumber(amountValue);
-  const shares = toNumber(sharesValue) ?? (type === "YieldClaimed" ? 0 : null);
+  const amount = toExactAmount(amountValue);
+  const shares = toExactAmount(sharesValue) ?? (type === "YieldClaimed" ? "0" : null);
 
   if (!address || amount === null || shares === null) {
     return null;
@@ -178,7 +190,7 @@ function parseVaultEvent(
   };
 }
 
-function extractVaultEvent(tx: unknown): Partial<VaultEvent> | null {
+function extractVaultEvent(tx: unknown): ExactVaultEvent | null {
   const sourceAccount = extractSourceAccount(tx);
   const candidates: unknown[] = [];
 
@@ -633,8 +645,8 @@ export class EventIndexer {
         id: eventId,
         type: parsed.type!,
         address: parsed.address!,
-        amount: parsed.amount!,
-        shares: parsed.shares!,
+        amount: Number(parsed.amount),
+        shares: Number(parsed.shares),
         timestamp: Date.now(),
         ledger,
         txHash,
@@ -648,8 +660,8 @@ export class EventIndexer {
           event_index: 0,
           type: event.type,
           address: event.address,
-          usdc: event.amount,
-          shares: event.shares,
+          usdc: parsed.amount,
+          shares: parsed.shares,
           ts: event.timestamp,
         });
       }
