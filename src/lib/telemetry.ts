@@ -71,6 +71,52 @@ export const WEB_VITAL_NAMES = ["CLS", "FCP", "INP", "LCP", "TTFB", "FID"] as co
 /** Ratings accepted as the `rating` label. */
 export const WEB_VITAL_RATINGS: readonly WebVitalRating[] = ["good", "needs-improvement", "poor"];
 
+/**
+ * Known frontend error kinds accepted as the `kind` label.
+ * Unknown kinds are mapped to "unknown" to bound Prometheus series.
+ */
+export const KNOWN_ERROR_KINDS = [
+  "runtime",
+  "unhandledrejection",
+  "promiserejection",
+  "contract",
+  "network",
+  "react",
+  "validation",
+] as const;
+
+/**
+ * Known Soroban contract error names from the registry and vault error tables.
+ * Unknown contract error names are mapped to "unknown" to bound Prometheus series.
+ */
+export const KNOWN_CONTRACT_ERROR_NAMES = [
+  // Registry errors
+  "NotWhitelisted",
+  "UpdateTooFrequent",
+  "ProjectArchived",
+  "Paused",
+  "ProjectNotFound",
+  "ScoresOutOfRange",
+  // Vault errors
+  "VaultPaused",
+  "Unauthorized",
+  "InsufficientBalance",
+] as const;
+
+/**
+ * Known navigation types from the Navigation Timing API and Performance API.
+ * Unknown types are mapped to "unknown" to bound OTLP span attributes.
+ * See: https://www.w3.org/TR/navigation-timing-2/#sec-performance-navigation-types
+ */
+export const KNOWN_NAVIGATION_TYPES = [
+  "navigate",
+  "reload",
+  "back_forward",
+  "back-forward", // Alternative format used by some implementations
+  "prerender",
+  "restore",
+] as const;
+
 const MAX_MESSAGE_LENGTH = 8192;
 const MAX_STACK_LENGTH = 16384;
 const MAX_URL_LENGTH = 2048;
@@ -190,6 +236,46 @@ export function classifyTelemetryReport(value: unknown): TelemetryReport | null 
   return null;
 }
 
+/**
+ * Normalize error kind to a known value or "unknown".
+ * Bounds the Prometheus series vocabulary for the `kind` label.
+ */
+export function normalizeErrorKind(kind: string): string {
+  if ((KNOWN_ERROR_KINDS as readonly string[]).includes(kind)) {
+    return kind;
+  }
+  return "unknown";
+}
+
+/**
+ * Normalize contract error name to a known value, "none", or "unknown".
+ * Bounds the Prometheus series vocabulary for the `contract_error_name` label.
+ */
+export function normalizeContractErrorName(name: string | undefined): string {
+  if (name === undefined) {
+    return "none";
+  }
+  if ((KNOWN_CONTRACT_ERROR_NAMES as readonly string[]).includes(name)) {
+    return name;
+  }
+  return "unknown";
+}
+
+/**
+ * Normalize navigation type to a known value or "unknown".
+ * Bounds the OTLP span attribute vocabulary for Web Vitals navigation context.
+ * Note: This does NOT affect Prometheus metrics; it only enriches traced spans.
+ */
+export function normalizeNavigationType(navigationType: string | undefined): string {
+  if (navigationType === undefined) {
+    return "unknown";
+  }
+  if ((KNOWN_NAVIGATION_TYPES as readonly string[]).includes(navigationType)) {
+    return navigationType;
+  }
+  return "unknown";
+}
+
 // ── Body size ───────────────────────────────────────────────────────────────
 
 /**
@@ -220,14 +306,19 @@ export function forwardTelemetryToOtlp(classified: TelemetryReport): void {
     classified.type === "error"
       ? {
           "telemetry.type": "error",
-          "telemetry.kind": classified.report.kind,
-          "telemetry.contract_error_name": classified.report.contractErrorName ?? "none",
+          "telemetry.kind": normalizeErrorKind(classified.report.kind),
+          "telemetry.contract_error_name": normalizeContractErrorName(
+            classified.report.contractErrorName,
+          ),
         }
       : {
           "telemetry.type": "web-vital",
           "telemetry.name": classified.report.name,
           "telemetry.rating": classified.report.rating,
           "telemetry.value": classified.report.value,
+          "telemetry.navigation_type": normalizeNavigationType(
+            classified.report.navigationType,
+          ),
         };
 
   const span = tracer.startSpan("frontend.telemetry", { attributes });
