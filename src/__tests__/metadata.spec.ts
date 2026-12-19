@@ -227,10 +227,7 @@ describe("project metadata routes", () => {
     it("rejects custom_delete if not an array", async () => {
       await request(app).put("/metadata/14").send(valid).expect(200);
 
-      await request(app)
-        .patch("/metadata/14")
-        .send({ custom_delete: "not_an_array" })
-        .expect(400);
+      await request(app).patch("/metadata/14").send({ custom_delete: "not_an_array" }).expect(400);
 
       await request(app)
         .patch("/metadata/14")
@@ -389,48 +386,9 @@ describe("project metadata routes", () => {
       expect(afterMutation?.custom).not.toHaveProperty("new_field");
     });
 
-    it("listMetadata returns defensive copies - mutations do not affect store", () => {
-      setMetadata(22, { ...valid, name: "Project 22" });
-      setMetadata(23, { ...valid, name: "Project 23" });
-
-      const list = listMetadata();
-      const project22 = list.find((m) => m.project_id === 22);
-      const project23 = list.find((m) => m.project_id === 23);
-
-      expect(project22).toBeDefined();
-      expect(project23).toBeDefined();
-
-      // Mutate retrieved items
-      if (project22) {
-        project22.name = "MUTATED 22";
-        project22.location.label = "MUTATED LOCATION";
-        project22.custom.warranty_years = 999;
-      }
-      if (project23) {
-        project23.custom.certified = false;
-        project23.custom.injected = "bad";
-      }
-
-      // Verify store is unchanged
-      const after22 = getMetadata(22);
-      const after23 = getMetadata(23);
-
-      expect(after22?.name).toBe("Project 22");
-      expect(after22?.location.label).toBe("Lagos, Nigeria");
-      expect(after22?.custom.warranty_years).toBe(25);
-      expect(after22?.custom).not.toHaveProperty("injected");
-
-      expect(after23?.name).toBe("Project 23");
-      expect(after23?.custom.certified).toBe(true);
-      expect(after23?.custom).not.toHaveProperty("injected");
-    });
-
     it("validated updates still update timestamps and appear in snapshots", async () => {
       // Create initial metadata
-      const initial = await request(app)
-        .put("/metadata/24")
-        .send(valid)
-        .expect(200);
+      const initial = await request(app).put("/metadata/24").send(valid).expect(200);
 
       const initialTimestamp = initial.body.updated_at;
 

@@ -174,14 +174,18 @@ describe("POST /v1/telemetry (#770)", () => {
         .post("/v1/telemetry")
         .set("Content-Type", "text/plain")
         .send(
-          JSON.stringify({ kind: "runtime", message: "boom", contractErrorName: "InvalidScore" }),
+          JSON.stringify({
+            kind: "runtime",
+            message: "boom",
+            contractErrorName: "UpdateTooFrequent",
+          }),
         )
         .expect(204);
 
       const text = await metricsText(app);
       expect(text).toContain("frontend_errors_total");
       expect(text).toContain('kind="runtime"');
-      expect(text).toContain('contract_error_name="InvalidScore"');
+      expect(text).toContain('contract_error_name="UpdateTooFrequent"');
     });
 
     it('uses contract_error_name="none" when no contract error is present', async () => {
@@ -429,8 +433,18 @@ describe("telemetry helpers (#770)", () => {
       expect(uniqueNormalized.has("unknown")).toBe(true);
     });
   });
+});
 
-  describe("Prometheus label normalization integration", () => {
+describe("Prometheus label normalization integration", () => {
+  let app: Express;
+
+  beforeEach(() => {
+    resetCsrfStore();
+    register.resetMetrics();
+    app = buildApp();
+  });
+
+  describe("error kind normalization", () => {
     it("normalizes unknown error kinds in metrics", async () => {
       await request(app)
         .post("/v1/telemetry")
@@ -476,10 +490,7 @@ describe("telemetry helpers (#770)", () => {
     it("produces bounded series for many unknown kinds", async () => {
       const unknownKinds = ["kind1", "kind2", "kind3", "kind4", "kind5"];
       for (const kind of unknownKinds) {
-        await request(app)
-          .post("/v1/telemetry")
-          .send({ kind, message: "test" })
-          .expect(204);
+        await request(app).post("/v1/telemetry").send({ kind, message: "test" }).expect(204);
       }
 
       const text = await metricsText(app);
