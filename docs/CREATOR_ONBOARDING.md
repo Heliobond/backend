@@ -67,6 +67,8 @@ The unsigned transactions encode the registry arguments exactly, in contract ord
 
 Configure an HTTPS `METADATA_PINNER_URL` on the service hosting the backend to enable production approval. Startup validates the configured endpoint and wires `HttpMetadataPinner` with the optional `METADATA_PINNER_AUTH_TOKEN` and `METADATA_PINNER_TIMEOUT_MS`. When no provider is configured, the backend starts and approval returns `503 metadata_pinning_not_configured`. Deterministic stub pinning (`METADATA_PINNER_MODE=deterministic`) is reserved for tests and local development.
 
+The pinning service accepts the canonical bytes via `POST` and returns `{ "uri": "…" }`. It must also support `GET` on the same endpoint with a URL-encoded `uri` query parameter. The GET must resolve that URI and return the exact stored bytes as its response body. The backend sends the configured authentication to the same service for both requests and uses one timeout for the pair. It only records the URI and SHA-256 after the read-back hash matches. Failed retrieval or a hash mismatch returns `503 metadata_pinning_failed` and leaves the application in review.
+
 ## Review Concurrency
 
 Approving pins metadata asynchronously. If another review changes the application while the pin is in flight, only the first transition commits. The losing request returns `409 conflict`, and neither its pinned metadata nor its audit entry is recorded.

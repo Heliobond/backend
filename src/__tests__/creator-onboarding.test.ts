@@ -316,7 +316,7 @@ describe("creator onboarding pipeline (#771)", () => {
       setMetadataPinner({
         pin: async (bytes: Buffer) => {
           captured.bytes = bytes;
-          return { uri: "ipfs://pinned-example" };
+          return { uri: "ipfs://pinned-example", retrievedBytes: Buffer.from(bytes) };
         },
       });
 
@@ -333,6 +333,40 @@ describe("creator onboarding pipeline (#771)", () => {
       expect(verifyMetadataHash(bytes, approved.body.metadata_hash)).toBe(true);
       expect(approved.body.metadata_uri).toBe("ipfs://pinned-example");
     });
+
+    it.each([true, false])(
+      "checks HTTP read-back before approval (matching bytes: %s)",
+      async (match) => {
+        const uri = "ipfs://metadata";
+        const expected = computeMetadataHash(validMetadata);
+        const readBack = Buffer.from(expected.bytes);
+        if (!match) readBack[0] ^= 1;
+        const transport = jest
+          .fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>()
+          .mockResolvedValueOnce(Response.json({ uri }))
+          .mockResolvedValueOnce(new Response(new Uint8Array(readBack)));
+        setMetadataPinner(new HttpMetadataPinner("https://pin.example.com/pins", transport));
+        const created = (await submit(app).expect(201)).body;
+        await moveToReview(app, created.id);
+        const before = structuredClone(getApplication(created.id));
+        const result = await request(app)
+          .patch(`/admin/creators/applications/${created.id}`)
+          .set("Authorization", `Bearer ${ADMIN_KEY}`)
+          .send({ status: "approved" })
+          .expect(match ? 200 : 503);
+
+        expect(String(transport.mock.calls[1][0])).toBe(
+          "https://pin.example.com/pins?uri=ipfs%3A%2F%2Fmetadata",
+        );
+        expect(transport.mock.calls[1][1]).toMatchObject({ method: "GET", redirect: "error" });
+        if (match) {
+          expect(result.body).toMatchObject({ metadata_uri: uri, metadata_hash: expected.hash });
+        } else {
+          expect(result.body.error.code).toBe("metadata_pinning_failed");
+          expect(getApplication(created.id)).toEqual(before);
+        }
+      },
+    );
 
     it("produces a stable hash regardless of metadata key order", () => {
       const reordered = {
@@ -369,7 +403,7 @@ describe("creator onboarding pipeline (#771)", () => {
     ])(
       "leaves the application in_review when the provider returns a %s URI",
       async (_label, uri) => {
-        setMetadataPinner({ pin: async () => ({ uri }) });
+        setMetadataPinner({ pin: async (bytes) => ({ uri, retrievedBytes: Buffer.from(bytes) }) });
         const created = (await submit(app).expect(201)).body;
         await moveToReview(app, created.id);
 
@@ -390,7 +424,7 @@ describe("creator onboarding pipeline (#771)", () => {
 
     it("stores a valid provider URI unchanged and builds a compatible create_project tx", async () => {
       const uri = "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
-      setMetadataPinner({ pin: async () => ({ uri }) });
+      setMetadataPinner({ pin: async (bytes) => ({ uri, retrievedBytes: Buffer.from(bytes) }) });
       const created = (await submit(app).expect(201)).body;
       const approved = await approve(app, created.id);
       expect(approved.body.metadata_uri).toBe(uri);
@@ -496,8 +530,8 @@ describe("creator onboarding pipeline (#771)", () => {
       await moveToReview(appWithSignal, created.id);
       const before = structuredClone(getApplication(created.id));
       const auditBefore = [...auditLines];
-      let finishPin!: (value: { uri: string }) => void;
-      const latePin = new Promise<{ uri: string }>((resolve) => {
+      let finishPin!: (value: { uri: string; retrievedBytes: Buffer }) => void;
+      const latePin = new Promise<{ uri: string; retrievedBytes: Buffer }>((resolve) => {
         finishPin = resolve;
       });
       setMetadataPinner({
@@ -513,7 +547,7 @@ describe("creator onboarding pipeline (#771)", () => {
         .send({ status: "approved" })
         .expect(503);
       expect(res.body.error.code).toBe("metadata_pinning_aborted");
-      finishPin({ uri: "ipfs://metadata" });
+      finishPin({ uri: "ipfs://metadata", retrievedBytes: Buffer.alloc(0) });
       expect(getApplication(created.id)).toEqual(before);
       expect(auditLines).toEqual(auditBefore);
     });
@@ -791,13 +825,10 @@ describe("creator onboarding pipeline (#771)", () => {
     });
 
     it("wires and uses a configured production endpoint when approving metadata", async () => {
-      const mockTransport = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>(
-        async () =>
-          new Response(JSON.stringify({ uri: "ipfs://bafyproductionpinnedcid" }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          }),
-      );
+      const mockTransport = jest
+        .fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>()
+        .mockResolvedValueOnce(Response.json({ uri: "ipfs://bafyproductionpinnedcid" }))
+        .mockResolvedValueOnce(new Response(computeMetadataHash(validMetadata).canonical));
 
       configureMetadataPinnerFromEnv(
         {
@@ -813,11 +844,14 @@ describe("creator onboarding pipeline (#771)", () => {
       const approved = await approve(app, created.id);
 
       expect(approved.body.metadata_uri).toBe("ipfs://bafyproductionpinnedcid");
-      expect(mockTransport).toHaveBeenCalledTimes(1);
+      expect(mockTransport).toHaveBeenCalledTimes(2);
       expect(mockTransport.mock.calls[0][0]).toBe("https://pin.heliobond.example/v1/pin");
       expect(mockTransport.mock.calls[0][1]?.headers).toEqual({
         Authorization: "Bearer prod-pin-token",
         "Content-Type": "application/octet-stream",
+      });
+      expect(mockTransport.mock.calls[1][1]?.headers).toEqual({
+        Authorization: "Bearer prod-pin-token",
       });
     });
 

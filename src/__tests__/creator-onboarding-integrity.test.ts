@@ -430,9 +430,11 @@ describe("creator onboarding integrity", () => {
       const pending: Array<{ resolve: (uri: string) => void }> = [];
       let notify: (() => void) | null = null;
       const pinner: MetadataPinner = {
-        pin: () =>
-          new Promise<{ uri: string }>((resolve) => {
-            pending.push({ resolve: (uri) => resolve({ uri }) });
+        pin: (bytes) =>
+          new Promise<{ uri: string; retrievedBytes: Buffer }>((resolve) => {
+            pending.push({
+              resolve: (uri) => resolve({ uri, retrievedBytes: Buffer.from(bytes) }),
+            });
             notify?.();
           }),
       };

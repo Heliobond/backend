@@ -27,17 +27,18 @@ export class SolarEdgeProvider implements SolarDataProvider {
     const siteId = credentials.metadata.site_id as string;
     const apiKey = credentials.api_key;
 
-    // Fetch current power and overview
-    const [powerData, overviewData] = await Promise.all([
+    // Fetch current power and site details
+    const [powerData, siteDetails] = await Promise.all([
       this.fetchCurrentPower(siteId, apiKey),
-      this.fetchSiteOverview(siteId, apiKey),
+      this.fetchSiteDetails(siteId, apiKey),
     ]);
 
-    const rawPayload = { powerData, overviewData, fetched_at: Date.now() };
+    const rawPayload = { powerData, siteDetails, fetched_at: Date.now() };
 
     // Extract metrics
-    const power_output_kw = (powerData.power ?? 0) / 1000; // Convert W to kW
-    const max_power_kw = (overviewData.peakPower ?? 0) / 1000;
+    const power_output_kw = powerData.unit === "kW" ? powerData.power : powerData.power / 1000;
+    // Site Details reports installed peak capacity in kWp.
+    const max_power_kw = siteDetails.peakPower;
     const efficiency_pct =
       max_power_kw > 0 ? Math.min(100, (power_output_kw / max_power_kw) * 100) : 0;
 
@@ -55,7 +56,7 @@ export class SolarEdgeProvider implements SolarDataProvider {
     };
   }
 
-  private async fetchCurrentPower(siteId: string, apiKey: string): Promise<any> {
+  private async fetchCurrentPower(siteId: string, apiKey: string) {
     const url = `${this.baseUrl}/site/${siteId}/currentPowerFlow.json?api_key=${apiKey}`;
 
     const response = await fetch(url, {
@@ -75,14 +76,19 @@ export class SolarEdgeProvider implements SolarDataProvider {
       power: data.siteCurrentPowerFlow?.PV?.currentPower,
     });
 
+    const unit = data.siteCurrentPowerFlow?.unit ?? "W";
+    if (unit !== "W" && unit !== "kW") {
+      throw new Error(`Unsupported SolarEdge current power flow unit: ${unit}`);
+    }
+
     return {
       power: data.siteCurrentPowerFlow?.PV?.currentPower ?? 0,
-      unit: data.siteCurrentPowerFlow?.unit ?? "W",
+      unit,
     };
   }
 
-  private async fetchSiteOverview(siteId: string, apiKey: string): Promise<any> {
-    const url = `${this.baseUrl}/site/${siteId}/overview.json?api_key=${apiKey}`;
+  private async fetchSiteDetails(siteId: string, apiKey: string) {
+    const url = `${this.baseUrl}/site/${siteId}/details.json?api_key=${apiKey}`;
 
     const response = await fetch(url, {
       headers: { "Content-Type": "application/json" },
@@ -94,16 +100,17 @@ export class SolarEdgeProvider implements SolarDataProvider {
     }
 
     const data = (await response.json()) as {
-      overview?: { peakPower?: number; installationDate?: string };
+      details?: { peakPower?: number; installationDate?: string };
     };
-    logger.debug("[solaredge] Fetched site overview", {
+    logger.debug("[solaredge] Fetched site details", {
       siteId,
-      peakPower: data.overview?.peakPower,
+      peakPower: data.details?.peakPower,
     });
 
     return {
-      peakPower: data.overview?.peakPower ?? 0,
-      installationDate: data.overview?.installationDate,
+      peakPower: data.details?.peakPower ?? 0,
+      peakPowerUnit: "kWp",
+      installationDate: data.details?.installationDate,
     };
   }
 
