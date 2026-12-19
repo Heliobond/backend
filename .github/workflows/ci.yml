@@ -113,6 +113,9 @@ jobs:
       - name: Audit dependencies
         run: node scripts/dependency-audit.mjs
 
+      - name: Check Jest suite discovery
+        run: node scripts/check-jest-discovery.cjs
+
       - name: Test
         run: bun run test
 

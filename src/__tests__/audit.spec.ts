@@ -2,13 +2,23 @@ import request from "supertest";
 import express, { Express } from "express";
 import adminRouter from "../routes/admin";
 import * as registry from "../lib/registry";
-import * as iot from "../routes/iot";
-import * as scoring from "../lib/scoring";
+import { updateScoreForProject } from "../lib/scoreService";
 import { clearAuditLog, getAuditLog, recordAudit, auditToCsv } from "../lib/audit";
 
+jest.mock("../config", () => {
+  const actual = jest.requireActual("../config");
+  return {
+    ...actual,
+    config: {
+      ...actual.config,
+      PROJECT_REGISTRY_CONTRACT_ID: "dummy-registry-id",
+      ADMIN_API_KEY: "test-key",
+    },
+  };
+});
+
 jest.mock("../lib/registry");
-jest.mock("../routes/iot");
-jest.mock("../lib/scoring");
+jest.mock("../lib/scoreService", () => ({ updateScoreForProject: jest.fn() }));
 
 describe("audit trail", () => {
   let app: Express;
@@ -43,14 +53,38 @@ describe("audit trail", () => {
     });
 
     it("increments id monotonically across entries", () => {
-      const a = recordAudit({ project_id: 1, credit_quality: 80, green_impact: 70, tx_hash: "tx1", triggered_by: "api" });
-      const b = recordAudit({ project_id: 2, credit_quality: 90, green_impact: 60, tx_hash: "tx2", triggered_by: "cron" });
+      const a = recordAudit({
+        project_id: 1,
+        credit_quality: 80,
+        green_impact: 70,
+        tx_hash: "tx1",
+        triggered_by: "api",
+      });
+      const b = recordAudit({
+        project_id: 2,
+        credit_quality: 90,
+        green_impact: 60,
+        tx_hash: "tx2",
+        triggered_by: "cron",
+      });
       expect(b.id).toBe(a.id + 1);
     });
 
     it("filters by project_id", () => {
-      recordAudit({ project_id: 1, credit_quality: 80, green_impact: 70, tx_hash: "tx1", triggered_by: "api" });
-      recordAudit({ project_id: 2, credit_quality: 90, green_impact: 60, tx_hash: "tx2", triggered_by: "api" });
+      recordAudit({
+        project_id: 1,
+        credit_quality: 80,
+        green_impact: 70,
+        tx_hash: "tx1",
+        triggered_by: "api",
+      });
+      recordAudit({
+        project_id: 2,
+        credit_quality: 90,
+        green_impact: 60,
+        tx_hash: "tx2",
+        triggered_by: "api",
+      });
       const results = getAuditLog({ project_id: 1 });
       expect(results).toHaveLength(1);
       expect(results[0].project_id).toBe(1);
@@ -58,8 +92,22 @@ describe("audit trail", () => {
 
     it("filters by from/to time range", () => {
       const now = Date.now();
-      recordAudit({ project_id: 1, credit_quality: 80, green_impact: 70, tx_hash: "tx-old", triggered_by: "api", timestamp: now - 10000 });
-      recordAudit({ project_id: 1, credit_quality: 85, green_impact: 75, tx_hash: "tx-new", triggered_by: "api", timestamp: now });
+      recordAudit({
+        project_id: 1,
+        credit_quality: 80,
+        green_impact: 70,
+        tx_hash: "tx-old",
+        triggered_by: "api",
+        timestamp: now - 10000,
+      });
+      recordAudit({
+        project_id: 1,
+        credit_quality: 85,
+        green_impact: 75,
+        tx_hash: "tx-new",
+        triggered_by: "api",
+        timestamp: now,
+      });
       const results = getAuditLog({ from: now - 5000 });
       expect(results).toHaveLength(1);
       expect(results[0].tx_hash).toBe("tx-new");
@@ -68,10 +116,18 @@ describe("audit trail", () => {
 
   describe("auditToCsv", () => {
     it("produces a header row and one data row per entry", () => {
-      const entry = recordAudit({ project_id: 1, credit_quality: 80, green_impact: 70, tx_hash: "tx-csv", triggered_by: "api" });
+      const entry = recordAudit({
+        project_id: 1,
+        credit_quality: 80,
+        green_impact: 70,
+        tx_hash: "tx-csv",
+        triggered_by: "api",
+      });
       const csv = auditToCsv([entry]);
       const lines = csv.trim().split("\n");
-      expect(lines[0]).toBe("id,project_id,credit_quality,green_impact,tx_hash,triggered_by,timestamp");
+      expect(lines[0]).toBe(
+        "id,project_id,credit_quality,green_impact,tx_hash,triggered_by,timestamp",
+      );
       expect(lines[1]).toContain("tx-csv");
       expect(lines[1]).toContain("api");
     });
@@ -82,26 +138,32 @@ describe("audit trail", () => {
       const res = await request(app)
         .get("/admin/audit")
         .set("Authorization", "Bearer test-key")
+        .set("X-Request-Timestamp", String(Date.now()))
         .expect(200);
-      expect(res.body).toEqual({ count: 0, entries: [] });
+      expect(res.body).toEqual({ count: 0, total: 0, limit: 50, offset: 0, entries: [] });
     });
 
     it("records and returns an audit entry after POST /update-scores", async () => {
       (registry.getTotalProjects as jest.Mock).mockResolvedValue(1);
-      (iot.getSolarData as jest.Mock).mockReturnValue({ efficiency_pct: 85, power_output_kw: 500, max_power_kw: 1000, timestamp: Date.now() });
-      (iot.getSatelliteData as jest.Mock).mockReturnValue({ forest_density_pct: 60, ndvi_score: 0.6, timestamp: Date.now() });
-      (scoring.computeScores as jest.Mock).mockReturnValue({ credit_quality: 85, green_impact: 70 });
-      (registry.updateImpactScore as jest.Mock).mockResolvedValue("tx-audit-1");
+      jest.mocked(updateScoreForProject).mockResolvedValue({
+        status: "success",
+        projectId: 1,
+        creditQuality: 85,
+        greenImpact: 70,
+        txHash: "tx-audit-1",
+      });
 
       await request(app)
         .post("/admin/update-scores")
         .set("Authorization", "Bearer test-key")
+        .set("X-Request-Timestamp", String(Date.now()))
         .send({})
         .expect(200);
 
       const res = await request(app)
         .get("/admin/audit")
         .set("Authorization", "Bearer test-key")
+        .set("X-Request-Timestamp", String(Date.now()))
         .expect(200);
 
       expect(res.body.count).toBe(1);
@@ -115,11 +177,18 @@ describe("audit trail", () => {
     });
 
     it("returns CSV when format=csv is requested", async () => {
-      recordAudit({ project_id: 3, credit_quality: 90, green_impact: 80, tx_hash: "tx-csv-test", triggered_by: "cron" });
+      recordAudit({
+        project_id: 3,
+        credit_quality: 90,
+        green_impact: 80,
+        tx_hash: "tx-csv-test",
+        triggered_by: "cron",
+      });
 
       const res = await request(app)
         .get("/admin/audit?format=csv")
         .set("Authorization", "Bearer test-key")
+        .set("X-Request-Timestamp", String(Date.now()))
         .expect(200);
 
       expect(res.headers["content-type"]).toMatch(/text\/csv/);
@@ -128,12 +197,25 @@ describe("audit trail", () => {
     });
 
     it("filters by project_id query param", async () => {
-      recordAudit({ project_id: 1, credit_quality: 80, green_impact: 70, tx_hash: "tx-p1", triggered_by: "api" });
-      recordAudit({ project_id: 2, credit_quality: 90, green_impact: 60, tx_hash: "tx-p2", triggered_by: "api" });
+      recordAudit({
+        project_id: 1,
+        credit_quality: 80,
+        green_impact: 70,
+        tx_hash: "tx-p1",
+        triggered_by: "api",
+      });
+      recordAudit({
+        project_id: 2,
+        credit_quality: 90,
+        green_impact: 60,
+        tx_hash: "tx-p2",
+        triggered_by: "api",
+      });
 
       const res = await request(app)
         .get("/admin/audit?project_id=1")
         .set("Authorization", "Bearer test-key")
+        .set("X-Request-Timestamp", String(Date.now()))
         .expect(200);
 
       expect(res.body.count).toBe(1);
@@ -184,4 +266,3 @@ describe("audit trail", () => {
     });
   });
 });
-

@@ -13,16 +13,13 @@ import {
   buildImpactCertificate,
   certificatePdf,
   getImpactCertificatePublicKey,
+  isImpactCertificatePeriod,
 } from "../lib/impactCertificate";
 
 const CARBON_OFFSET_FACTOR = 0.05;
 const CARBON_CREDIT_FACTOR = 0.5;
 
 const router = Router();
-
-function validPeriod(value: unknown): value is string {
-  return typeof value === "string" && /^\d{4}-Q[1-4]$/.test(value);
-}
 
 function assertCertificateAccess(req: Request, address: string): void {
   const wallet = req.header("x-wallet-address")?.trim();
@@ -51,9 +48,8 @@ async function getPortfolioData() {
     // Expected output based on capacity factor
     const expected_output = solar.max_power_kw * 24 * 365 * 0.2; // 20% capacity factor
     const actual_output = solar.power_output_kw * 24 * 365 * 0.2;
-    const actual_vs_expected_ratio = expected_output > 0 
-      ? Math.min(1.2, Math.max(0.5, actual_output / expected_output))
-      : 0;
+    const actual_vs_expected_ratio =
+      expected_output > 0 ? Math.min(1.2, Math.max(0.5, actual_output / expected_output)) : 0;
 
     return {
       id,
@@ -123,7 +119,9 @@ router.get(
       const format = req.query.format === undefined ? "json" : req.query.format;
       if (!address || address.length > 128)
         throw badRequest("address must be a non-empty wallet address");
-      if (!validPeriod(period)) throw badRequest("period must use YYYY-Q1 through YYYY-Q4 format");
+      if (!isImpactCertificatePeriod(period)) {
+        throw badRequest("period must use YYYY-Q1 through YYYY-Q4 format");
+      }
       if (format !== "json" && format !== "pdf") throw badRequest("format must be json or pdf");
       assertCertificateAccess(req, address);
 

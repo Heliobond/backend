@@ -13,7 +13,7 @@ export default {
   ],
   modulePathIgnorePatterns: ["<rootDir>/dist/"],
   testEnvironment: "node",
-  testMatch: ["**/__tests__/**/*.test.ts"],
+  testMatch: ["**/__tests__/**/*.{test,spec}.ts"],
   clearMocks: true,
   collectCoverageFrom: ["src/**/*.ts", "!src/**/__tests__/**"],
   coverageDirectory: "coverage",

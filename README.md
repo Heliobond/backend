@@ -298,6 +298,7 @@ Create a `.env` file (see `.env.example`):
 | `RPC_URL`                      | No       | `https://soroban-testnet.stellar.org` | Stellar RPC endpoint                                                  |
 | `PORT`                         | No       | `3001`                                | HTTP port the server listens on                                       |
 | `FRONTEND_URL`                 | No       | `http://localhost:3000`               | Origin allowed by CORS                                                |
+| `IMPACT_CERTIFICATE_PRIVATE_KEY` | Yes, except in development and test | — | Canonical base64-encoded 32-byte Ed25519 seed. Generate with `openssl rand -base64 32`. Development and test use an ephemeral key when unset. |
 | `ADMIN_API_KEY`                | No       | —                                     | Bearer token for `/v1/admin/*` and other admin-gated routes. If unset, the server starts but admin endpoints fail closed with `500 server_misconfigured` |
 | `RATE_LIMIT_WINDOW_MS`         | No       | `60000`                               | Public rate-limit window (ms)                                         |
 | `RATE_LIMIT_MAX`               | No       | `100`                                 | Public max requests per IP per window                                 |
@@ -328,8 +329,8 @@ bun install
 
 # 2. Configure environment
 cp .env.example .env
-# Edit .env — ADMIN_SECRET_KEY and PROJECT_REGISTRY_CONTRACT_ID are required to
-# start the server; the rest have sensible defaults.
+# Edit .env and set ADMIN_SECRET_KEY and PROJECT_REGISTRY_CONTRACT_ID.
+# Set NODE_ENV=development for local runs without an impact signing seed.
 
 # 3. Development (ts-node + hourly cron + 5-min indexer)
 bun run dev          # -> Heliobond backend listening on port 3001
@@ -339,7 +340,7 @@ bun run dev:no-watch # same, without file watching
 # Verify it's up
 curl http://localhost:3001/health
 
-# Production
+# Production (set NODE_ENV=production and IMPACT_CERTIFICATE_PRIVATE_KEY in .env)
 bun run build && bun start
 
 # Quality gate

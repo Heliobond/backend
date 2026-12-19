@@ -44,6 +44,12 @@ export class MetadataValidationError extends Error {
 const store = new Map<number, ProjectMetadata>();
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isCalendarDate(value: string): boolean {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
 export const MAX_METADATA_NAME_LENGTH = 255;
 export const MAX_CUSTOM_FIELDS = 50;
 export const MAX_CUSTOM_SERIALIZED_BYTES = 8 * 1024;
@@ -79,7 +85,9 @@ function validateCustom(raw: unknown): Record<string, string | number | boolean>
   }
   const entries = Object.entries(raw);
   if (entries.length > MAX_CUSTOM_FIELDS) {
-    throw new MetadataValidationError(`custom must contain no more than ${MAX_CUSTOM_FIELDS} fields`);
+    throw new MetadataValidationError(
+      `custom must contain no more than ${MAX_CUSTOM_FIELDS} fields`,
+    );
   }
   const out: Record<string, string | number | boolean> = {};
   for (const [key, value] of entries) {
@@ -97,19 +105,27 @@ function validateCustom(raw: unknown): Record<string, string | number | boolean>
 }
 
 /** Validate a full metadata payload, returning a normalised object. */
-export function validateMetadata(input: MetadataInput): Omit<ProjectMetadata, "project_id" | "updated_at"> {
+export function validateMetadata(
+  input: MetadataInput,
+): Omit<ProjectMetadata, "project_id" | "updated_at"> {
   const { name, description, location, installation_date, custom } = input;
 
   if (typeof name !== "string" || name.trim().length === 0) {
     throw new MetadataValidationError("name must be a non-empty string");
   }
   if (name.trim().length > MAX_METADATA_NAME_LENGTH) {
-    throw new MetadataValidationError(`name must be no longer than ${MAX_METADATA_NAME_LENGTH} characters`);
+    throw new MetadataValidationError(
+      `name must be no longer than ${MAX_METADATA_NAME_LENGTH} characters`,
+    );
   }
   if (typeof description !== "string") {
     throw new MetadataValidationError("description must be a string");
   }
-  if (typeof installation_date !== "string" || !ISO_DATE.test(installation_date) || Number.isNaN(Date.parse(installation_date))) {
+  if (
+    typeof installation_date !== "string" ||
+    !ISO_DATE.test(installation_date) ||
+    !isCalendarDate(installation_date)
+  ) {
     throw new MetadataValidationError("installation_date must be a valid ISO date (YYYY-MM-DD)");
   }
 
@@ -124,7 +140,11 @@ export function validateMetadata(input: MetadataInput): Omit<ProjectMetadata, "p
 
 export function setMetadata(projectId: number, input: MetadataInput): ProjectMetadata {
   const validated = validateMetadata(input);
-  const meta: ProjectMetadata = { project_id: projectId, ...validated, updated_at: new Date().toISOString() };
+  const meta: ProjectMetadata = {
+    project_id: projectId,
+    ...validated,
+    updated_at: new Date().toISOString(),
+  };
   store.set(projectId, meta);
   return meta;
 }

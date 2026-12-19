@@ -17,14 +17,15 @@ describe("roles routes", () => {
 
   beforeEach(() => {
     app = buildApp();
-    // Seed an admin so tests can act as one
-    assignRole("admin-user", "admin");
+    jest.replaceProperty(process, "env", { ...process.env, ADMIN_API_KEY: "test-key" });
   });
+
+  afterEach(() => jest.restoreAllMocks());
 
   it("POST /api/roles — admin can assign a role", async () => {
     const res = await request(app)
       .post("/api/roles")
-      .set("X-User-Id", "admin-user")
+      .set("Authorization", "Bearer test-key")
       .send({ userId: "alice", role: "operator" })
       .expect(201);
     expect(res.body).toEqual({ userId: "alice", role: "operator" });
@@ -33,22 +34,22 @@ describe("roles routes", () => {
   it("POST /api/roles — rejects invalid role", async () => {
     await request(app)
       .post("/api/roles")
-      .set("X-User-Id", "admin-user")
+      .set("Authorization", "Bearer test-key")
       .send({ userId: "bob", role: "superuser" })
       .expect(400);
   });
 
-  it("POST /api/roles — viewer cannot assign roles (forbidden)", async () => {
+  it("POST /api/roles — viewer identity alone cannot assign roles", async () => {
     assignRole("viewer-user", "viewer");
     const res = await request(app)
       .post("/api/roles")
       .set("X-User-Id", "viewer-user")
       .send({ userId: "bob", role: "viewer" })
-      .expect(403);
+      .expect(401);
     expect(res.body).toEqual({
       error: {
-        code: "forbidden",
-        message: "This action requires the 'admin' role or higher",
+        code: "unauthorized",
+        message: "Missing or invalid bearer token",
       },
     });
   });
@@ -59,13 +60,16 @@ describe("roles routes", () => {
       .send({ userId: "bob", role: "viewer" })
       .expect(401);
     expect(res.body).toEqual({
-      error: { code: "unauthorized", message: "X-User-Id header is required" },
+      error: { code: "unauthorized", message: "Missing or invalid bearer token" },
     });
   });
 
   it("GET /api/roles — admin lists all roles", async () => {
     assignRole("listed-user", "viewer");
-    const res = await request(app).get("/api/roles").set("X-User-Id", "admin-user").expect(200);
+    const res = await request(app)
+      .get("/api/roles")
+      .set("Authorization", "Bearer test-key")
+      .expect(200);
     expect(res.body.roles).toEqual(
       expect.arrayContaining([expect.objectContaining({ userId: "listed-user", role: "viewer" })]),
     );
@@ -75,32 +79,34 @@ describe("roles routes", () => {
     assignRole("to-remove", "viewer");
     await request(app)
       .delete("/api/roles/to-remove")
-      .set("X-User-Id", "admin-user")
+      .set("Authorization", "Bearer test-key")
       .expect(200)
       .expect({ removed: true });
   });
 
   it("DELETE /api/roles/:userId — 404 for non-existent user", async () => {
-    await request(app).delete("/api/roles/ghost").set("X-User-Id", "admin-user").expect(404);
+    await request(app)
+      .delete("/api/roles/ghost")
+      .set("Authorization", "Bearer test-key")
+      .expect(404);
   });
 
   describe("RBAC Role-Based Access Control (Issue #273)", () => {
-    it("admin:write key / role -> 200 on privileged operations", async () => {
-      assignRole("write-admin", "admin");
+    it("valid admin bearer allows privileged operations", async () => {
       const res = await request(app)
         .post("/api/roles")
-        .set("X-User-Id", "write-admin")
+        .set("Authorization", "Bearer test-key")
         .send({ userId: "charlie", role: "operator" });
       expect(res.status).toBe(201);
     });
 
-    it("admin:read key / viewer role -> 403 when attempting write operations", async () => {
+    it("viewer identity alone fails bearer authentication", async () => {
       assignRole("read-viewer", "viewer");
       const res = await request(app)
         .post("/api/roles")
         .set("X-User-Id", "read-viewer")
         .send({ userId: "dave", role: "operator" });
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(401);
     });
 
     it("no key / unauthenticated user -> 401 rejected", async () => {
@@ -108,12 +114,12 @@ describe("roles routes", () => {
       expect(res.status).toBe(401);
     });
 
-    it("invalid key / unassigned user -> 403 forbidden", async () => {
+    it("invalid bearer is rejected", async () => {
       const res = await request(app)
         .post("/api/roles")
-        .set("X-User-Id", "unknown-user")
+        .set("Authorization", "Bearer invalid")
         .send({ userId: "eve", role: "operator" });
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(401);
     });
   });
 });
