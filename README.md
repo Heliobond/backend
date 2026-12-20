@@ -2,7 +2,7 @@
 
 Node.js oracle server for the Heliobond platform. It simulates IoT sensor data for solar panel and satellite readings, computes impact scores from that data, and submits `update_impact_score` transactions to the Soroban **ProjectRegistry** contract on Stellar. An hourly cron job keeps on-chain scores current automatically; the same logic is exposed over REST for on-demand updates.
 
-## System Overview
+## System Overview 
 
 Heliobond is a comprehensive platform for green energy investment tracking and impact scoring. The system consists of multiple components:
 
