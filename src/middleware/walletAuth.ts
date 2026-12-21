@@ -136,12 +136,11 @@ function verifySignature(
 
 /** Verify ownership of the expected wallet even when development auth is relaxed. */
 export function hasSignedWalletProof(req: Request, expectedAddress: string): boolean {
-  const address = req.header(ADDRESS_HEADER)?.trim();
-  const signature = req.header(SIGNATURE_HEADER);
-  const timestamp = req.header(TIMESTAMP_HEADER);
-  return (
-    address === expectedAddress &&
-    Boolean(signature && timestamp && verifySignature(req, expectedAddress, signature, timestamp))
+  return verifySignature(
+    req,
+    expectedAddress,
+    req.header(SIGNATURE_HEADER) ?? "",
+    req.header(TIMESTAMP_HEADER) ?? "",
   );
 }
 
