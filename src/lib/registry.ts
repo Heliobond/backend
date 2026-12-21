@@ -147,8 +147,10 @@ export async function updateImpactScore(
   return nextMutex;
 }
 
-export async function getTotalProjects(): Promise<number> {
+export async function getTotalProjects(signal?: AbortSignal): Promise<number> {
+  signal?.throwIfAborted();
   return withRpcConnection(async (client) => {
+    signal?.throwIfAborted();
     const contract = new Contract(REGISTRY_CONTRACT_ID);
     const dummyAccount = new Account(
       "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
@@ -164,7 +166,11 @@ export async function getTotalProjects(): Promise<number> {
 
     let sim: rpc.Api.SimulateTransactionResponse;
     try {
-      sim = await withRpcRetry(() => client.simulateTransaction(tx), "stellar:simulateTransaction");
+      sim = await withRpcRetry(
+        () => client.simulateTransaction(tx),
+        "stellar:simulateTransaction",
+        signal,
+      );
     } catch (err) {
       end();
       stellarRpcTotal.inc({ operation: "simulateTransaction", result: "failure" });
