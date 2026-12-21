@@ -136,10 +136,14 @@ export async function getReadiness(): Promise<ReadinessReport> {
     // leave dbReady false; not_ready will be reported to the caller
   }
 
+  const migrationsReady = dbReady && (await getMigrationHealth()).status === "healthy";
   return {
-    status: dbReady && rpcReady && satelliteReady && rpcCircuitReady ? "ready" : "not_ready",
+    status: dbReady && migrationsReady && rpcReady && satelliteReady && rpcCircuitReady
+      ? "ready"
+      : "not_ready",
     checks: {
       database: dbReady,
+      migrations: migrationsReady,
       rpc_pool: rpcReady,
       satellite: satelliteReady,
       rpc_circuit: rpcCircuitReady,

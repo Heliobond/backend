@@ -75,7 +75,7 @@ Full request/response details, validation rules, and error codes are in
 | `GET`  | `/v1/iot/satellite/:id`   | —            | Simulated satellite / vegetation reading for project `id`  |
 | `GET`  | `/v1/projects`            | —            | Paginated list of projects (`?page=&pageSize=`; `limit`/`cursor` aliases) |
 | `GET`  | `/v1/projects/:id`        | —            | Nested project detail (`{project, detail, verifiedMetadata}`); `404` if unknown |
-| `GET`  | `/v1/portfolio/:address`  | —            | Indexed deposit/withdraw history for an address            |
+| `GET`  | `/v1/portfolio/:address`  | API key            | Indexed deposit/withdraw history for an address            |
 | `POST` | `/v1/admin/update-scores` | Bearer token | Submit impact score update(s) to the Soroban contract      |
 | `POST` | `/v1/telemetry`           | —            | Ingest frontend error reports and Web Vitals (beacon)      |
 
@@ -363,22 +363,10 @@ node scripts/dependency-audit.mjs
 
 ## Dependency Pinning
 
-Critical packages are pinned to exact versions in `package.json` to prevent
-compromised or buggy minor/patch releases from being silently installed by
-`bun install`. The lockfile (`bun.lock`) records the resolved versions and is
-checked in so installs are reproducible.
-
-The following packages are pinned because they are security-sensitive or
-directly handle blockchain and HTTP trust boundaries:
-
-- `@stellar/stellar-sdk` — pinned; Stellar transaction signing and submission.
-- `express` — pinned; HTTP server and request routing.
-- `dotenv` — pinned; loads secrets and configuration.
-
-Only the packages listed above are pinned; all other dependencies retain their
-existing caret ranges. When upgrading a pinned package, change the exact version
-in `package.json`, run `bun install`, and commit the updated `bun.lock`. Do not
-change a pinned dependency back to a caret range.
+Direct runtime and development dependencies use exact versions in `package.json`.
+`bun.lock` records the resolved dependency tree for reproducible installs. To
+upgrade a dependency, change its exact version in `package.json`, run
+`bun install`, and commit the updated `bun.lock`.
 
 ## Deployment
 
@@ -436,7 +424,7 @@ Configure OpenTelemetry exporters in your environment to send data to your prefe
 | Runtime                       | Node.js 20                 |
 | Language                      | TypeScript                 |
 | HTTP framework                | Express 5                  |
-| Stellar SDK                   | `@stellar/stellar-sdk` v15 |
+| Stellar SDK                   | `@stellar/stellar-sdk` 17.1.0 |
 | Scheduler                     | `node-cron` v4             |
 | Package manager / test runner | Bun                        |
 | Test framework                | Jest + ts-jest + Supertest |

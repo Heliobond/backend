@@ -24,7 +24,7 @@ export function requireAdminBearer(req: Request, res: Response, next: NextFuncti
       code: "server_misconfigured",
       path: req.path,
     });
-    res.status(500).json({ error: "server_misconfigured", message: "ADMIN_API_KEY is not set" });
+    res.status(500).json(errorBody("server_misconfigured", "ADMIN_API_KEY is not set"));
     return;
   }
 
