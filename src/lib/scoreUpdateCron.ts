@@ -124,7 +124,7 @@ export async function runHourlyScoreUpdate(): Promise<void> {
 
           if (scoreResult.status === "deferred") {
             logger.warn(`[cron] project ${projectId}: RPC degraded, score queued for later`);
-            enqueue(projectId, scoreResult.creditQuality, scoreResult.greenImpact, "RPC degraded");
+            await enqueue(projectId, scoreResult.creditQuality, scoreResult.greenImpact, "RPC degraded");
             markCompleted(projectId, lockToken);
             resetErrorRateLimit(`cron:project-${projectId}`);
             // Not a success: the update was queued, not submitted. Counting it

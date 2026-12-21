@@ -113,7 +113,7 @@ router.post("/score-update", async (req: Request, res: Response) => {
             // and skipped the queue entirely, so the deferred update was
             // silently lost (#833). Mirror the cron behavior: enqueue
             // only, no history, no webhooks until a real tx_hash exists.
-            enqueue(projectId, scores.credit_quality, scores.green_impact, "RPC degraded");
+            await enqueue(projectId, scores.credit_quality, scores.green_impact, "RPC degraded");
             markCompleted(projectId, lockToken);
             return { project_id: projectId, tx_hash: "deferred", ...scores };
           }

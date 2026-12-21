@@ -33,14 +33,15 @@ import { logger } from "./logger";
  * submitted in the current hour window.
  */
 export async function runTxQueueRetry(): Promise<void> {
-  if (getQueueSize() === 0) return;
+  const queueSize = await getQueueSize();
+  if (queueSize === 0) return;
 
   if (!isRpcAvailable()) {
-    logger.info(`[cron] tx-queue: RPC unavailable, ${getQueueSize()} transactions pending`);
+    logger.info(`[cron] tx-queue: RPC unavailable, ${queueSize} transactions pending`);
     return;
   }
 
-  logger.info(`[cron] tx-queue: processing ${getQueueSize()} queued transactions`);
+  logger.info(`[cron] tx-queue: processing ${queueSize} queued transactions`);
 
   // Read max retries from config instead of hardcoding
   const maxRetries = parseInt(process.env.TX_QUEUE_MAX_RETRIES ?? "10", 10);
@@ -58,9 +59,9 @@ export async function runTxQueueRetry(): Promise<void> {
   // Items are only ever removed from the queue on success, on a detected
   // duplicate, or once they've exceeded MAX_RETRIES — never merely because
   // an attempt was made (see #532).
-  for (const item of getQueueSnapshot()) {
+  for (const item of await getQueueSnapshot()) {
     await withProjectLock(item.projectId, async () => {
-      if (!isCurrentQueueItem(item)) return;
+      if (!(await isCurrentQueueItem(item))) return;
       const idempotencyKey = generateIdempotencyKey(item.projectId);
       let reservation: string | undefined;
       try {
@@ -75,7 +76,7 @@ export async function runTxQueueRetry(): Promise<void> {
           logger.info(
             `[cron] tx-queue: project ${item.projectId} skipped — already submitted this hour (key=${idempotencyKey})`,
           );
-          remove(item.projectId);
+          await remove(item.projectId, item.revision);
           duplicates.push(item.projectId);
         } else {
           reservation = decision.reservation;
@@ -95,7 +96,7 @@ export async function runTxQueueRetry(): Promise<void> {
           );
           await completeIdempotencyKey(idempotencyKey, reservation);
           reservation = undefined;
-          remove(item.projectId);
+          await remove(item.projectId, item.revision);
           succeeded.push(item.projectId);
           logger.info(
             `[cron] tx-queue: project ${item.projectId} retried successfully tx=${tx_hash}`,
@@ -107,25 +108,25 @@ export async function runTxQueueRetry(): Promise<void> {
           logger.info(
             `[cron] tx-queue: project ${item.projectId} skipped (duplicate): ${err.message}`,
           );
-          remove(item.projectId);
+          await remove(item.projectId, item.revision);
           duplicates.push(item.projectId);
         } else {
           const errMsg = err instanceof Error ? err.message : String(err);
           if (reservation) await removeIdempotencyKey(idempotencyKey, reservation);
-          incrementRetry(item.projectId, errMsg);
+          await incrementRetry(item.projectId, errMsg, item.revision);
 
-          if (hasExceededMaxRetries(item.projectId)) {
+          if (await hasExceededMaxRetries(item.projectId, item.revision)) {
             logger.error(
               `[cron] tx-queue: project ${item.projectId} exceeded max retries (${maxRetries}), moving to dead-letter`,
             );
             // Move to dead-letter rather than silently dropping so operators
             // retain the structured project, attempt and last-error record and
             // can trigger an explicit replay (#1055).
-            moveToDeadLetter(item.projectId);
+            await moveToDeadLetter(item.projectId, item.revision);
             exhausted.push({ projectId: item.projectId, reason: errMsg });
           } else {
             logger.warn(
-              `[cron] tx-queue: project ${item.projectId} retry failed (attempt ${item.retryCount}), will retry`,
+              `[cron] tx-queue: project ${item.projectId} retry failed (attempt ${item.retryCount + 1}), will retry`,
             );
           }
         }

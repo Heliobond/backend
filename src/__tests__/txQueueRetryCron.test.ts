@@ -72,17 +72,17 @@ const mockIsRpcAvailable = isRpcAvailable as jest.MockedFunction<typeof isRpcAva
 const OLD_ENV = process.env;
 
 // Helper to drain the queue between tests
-function drainQueue(): void {
-  const snapshot = getQueueSnapshot();
+async function drainQueue(): Promise<void> {
+  const snapshot = await getQueueSnapshot();
   for (const item of snapshot) {
-    remove(item.projectId);
+    await remove(item.projectId);
   }
 }
 
 describe("runTxQueueRetry", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     jest.clearAllMocks();
-    drainQueue();
+    await drainQueue();
     process.env = { ...OLD_ENV };
     process.env.TX_QUEUE_MAX_RETRIES = "10";
   });
@@ -101,18 +101,18 @@ describe("runTxQueueRetry", () => {
   });
 
   it("logs and returns early when RPC is unavailable", async () => {
-    enqueue(1, 80, 70, "RPC unavailable");
+    await enqueue(1, 80, 70, "RPC unavailable");
     mockIsRpcAvailable.mockReturnValue(false);
 
     await runTxQueueRetry();
 
     expect(mockIsRpcAvailable).toHaveBeenCalled();
     expect(mockGetSolarData).not.toHaveBeenCalled();
-    expect(getQueueSize()).toBe(1); // item still queued
+    expect(await getQueueSize()).toBe(1); // item still queued
   });
 
   it("successfully retries and removes a queued transaction", async () => {
-    enqueue(1, 80, 70, "RPC unavailable");
+    await enqueue(1, 80, 70, "RPC unavailable");
 
     mockIsRpcAvailable.mockReturnValue(true);
     mockGetSolarData.mockReturnValue({
@@ -139,13 +139,13 @@ describe("runTxQueueRetry", () => {
     await runTxQueueRetry();
 
     expect(mockUpdateImpactScore).toHaveBeenCalledWith(1, 75, 72, "idempotency-key-1");
-    expect(getQueueSize()).toBe(0); // removed after success
+    expect(await getQueueSize()).toBe(0); // removed after success
   });
 
   it.each(["conservative-fallback", "cache", "stale"] as const)(
     "retains a retry without submission or a reserved idempotency key for %s",
     async (condition) => {
-      enqueue(1, 80, 70, "RPC unavailable");
+      await enqueue(1, 80, 70, "RPC unavailable");
       mockIsRpcAvailable.mockReturnValue(true);
       mockGetSolarData.mockReturnValue({
         power_output_kw: 750,
@@ -166,12 +166,12 @@ describe("runTxQueueRetry", () => {
 
       expect(mockUpdateImpactScore).not.toHaveBeenCalled();
       expect(removeIdempotencyKey).toHaveBeenCalledWith("retry-key", "lease");
-      expect(getQueueSnapshot()[0]?.retryCount).toBe(0);
+      expect((await getQueueSnapshot())[0]?.retryCount).toBe(0);
     },
   );
 
   it("skips and removes a transaction flagged as duplicate by idempotency check", async () => {
-    enqueue(1, 80, 70, "RPC unavailable");
+    await enqueue(1, 80, 70, "RPC unavailable");
 
     mockIsRpcAvailable.mockReturnValue(true);
     mockGetSolarData.mockReturnValue({
@@ -197,11 +197,11 @@ describe("runTxQueueRetry", () => {
     await runTxQueueRetry();
 
     expect(mockUpdateImpactScore).not.toHaveBeenCalled();
-    expect(getQueueSize()).toBe(0); // removed because it's a duplicate
+    expect(await getQueueSize()).toBe(0); // removed because it's a duplicate
   });
 
   it("removes a transaction when DuplicateSubmissionError is thrown", async () => {
-    enqueue(1, 80, 70, "RPC unavailable");
+    await enqueue(1, 80, 70, "RPC unavailable");
 
     mockIsRpcAvailable.mockReturnValue(true);
     mockGetSolarData.mockReturnValue({
@@ -229,11 +229,11 @@ describe("runTxQueueRetry", () => {
 
     await runTxQueueRetry();
 
-    expect(getQueueSize()).toBe(0); // removed because duplicate error was caught
+    expect(await getQueueSize()).toBe(0); // removed because duplicate error was caught
   });
 
   it("increments retry count and keeps item queued on transient failure", async () => {
-    enqueue(1, 80, 70, "RPC unavailable");
+    await enqueue(1, 80, 70, "RPC unavailable");
 
     mockIsRpcAvailable.mockReturnValue(true);
     mockGetSolarData.mockReturnValue({
@@ -259,17 +259,17 @@ describe("runTxQueueRetry", () => {
 
     await runTxQueueRetry();
 
-    expect(getQueueSize()).toBe(1); // still queued
-    const item = getQueueSnapshot()[0];
+    expect(await getQueueSize()).toBe(1); // still queued
+    const item = (await getQueueSnapshot())[0];
     expect(item.retryCount).toBe(1); // incremented
     expect(item.lastError).toBe("RPC timeout");
   });
 
   it("drops and removes an item after exceeding max retries", async () => {
-    enqueue(1, 80, 70, "RPC unavailable");
+    await enqueue(1, 80, 70, "RPC unavailable");
 
     // Simulate 9 prior failures
-    const snapshot = getQueueSnapshot();
+    const snapshot = await getQueueSnapshot();
     for (let i = 0; i < 9; i++) {
       snapshot[0].retryCount = i + 1;
     }
@@ -298,18 +298,18 @@ describe("runTxQueueRetry", () => {
 
     await runTxQueueRetry();
 
-    expect(getQueueSize()).toBe(0); // dropped after exceeding max retries
+    expect(await getQueueSize()).toBe(0); // dropped after exceeding max retries
   });
 
   it("reads max retries from TX_QUEUE_MAX_RETRIES environment variable", async () => {
     process.env.TX_QUEUE_MAX_RETRIES = "5";
 
-    enqueue(1, 80, 70, "RPC unavailable");
+    await enqueue(1, 80, 70, "RPC unavailable");
 
     // Simulate 9 prior failures. hasExceededMaxRetries uses the module-level MAX_RETRIES
     // which defaults to 10, so we need retryCount >= 10 to trigger the drop.
     // The log message will now show the correct value from TX_QUEUE_MAX_RETRIES (5).
-    const snapshot = getQueueSnapshot();
+    const snapshot = await getQueueSnapshot();
     snapshot[0].retryCount = 10;
 
     mockIsRpcAvailable.mockReturnValue(true);
@@ -337,13 +337,13 @@ describe("runTxQueueRetry", () => {
     await runTxQueueRetry();
 
     // Item should be dropped when hasExceededMaxRetries returns true
-    expect(getQueueSize()).toBe(0);
+    expect(await getQueueSize()).toBe(0);
   });
 
   it("processes multiple queued items in a single pass", async () => {
-    enqueue(1, 80, 70, "RPC unavailable");
-    enqueue(2, 85, 75, "RPC unavailable");
-    enqueue(3, 90, 80, "RPC timeout");
+    await enqueue(1, 80, 70, "RPC unavailable");
+    await enqueue(2, 85, 75, "RPC unavailable");
+    await enqueue(3, 90, 80, "RPC timeout");
 
     mockIsRpcAvailable.mockReturnValue(true);
     mockGetSolarData.mockReturnValue({
@@ -370,14 +370,14 @@ describe("runTxQueueRetry", () => {
     await runTxQueueRetry();
 
     expect(mockUpdateImpactScore).toHaveBeenCalledTimes(3);
-    expect(getQueueSize()).toBe(0); // all succeeded and removed
+    expect(await getQueueSize()).toBe(0); // all succeeded and removed
   });
 
   // Note: This test was marked as .failing because the idempotency fix mentioned
   // in issue #775 hadn't landed yet. If this test is now passing, the idempotency
   // issue may have been resolved.
   it("submits a deferred transaction in the same hour after idempotency window expires", async () => {
-    enqueue(1, 80, 70, "deferred");
+    await enqueue(1, 80, 70, "deferred");
 
     mockIsRpcAvailable.mockReturnValue(true);
     mockGetSolarData.mockReturnValue({
@@ -406,6 +406,6 @@ describe("runTxQueueRetry", () => {
     await runTxQueueRetry();
 
     expect(mockUpdateImpactScore).toHaveBeenCalled();
-    expect(getQueueSize()).toBe(0);
+    expect(await getQueueSize()).toBe(0);
   });
 });
