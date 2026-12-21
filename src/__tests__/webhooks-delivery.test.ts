@@ -18,6 +18,7 @@ jest.mock("../config", () => {
     },
   };
 });
+import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   deliverWebhooks,
   getWebhook,
@@ -57,6 +58,31 @@ afterAll(() => {
 });
 
 describe("deliverWebhooks", () => {
+  it("delivers a signature a receiver can verify against the exact UTF-8 body", async () => {
+    const id = register(0);
+    let receivedBody: Buffer | undefined;
+    fetchMock.mockImplementation(async (url, init) => {
+      const request = new Request(url, init);
+      receivedBody = Buffer.from(await request.arrayBuffer());
+      const signature = request.headers.get("X-Heliobond-Signature") ?? "";
+      const expected = `sha256=${createHmac("sha256", SECRET).update(receivedBody).digest("hex")}`;
+      const actualBytes = Buffer.from(signature);
+      const expectedBytes = Buffer.from(expected);
+      const verified =
+        actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes);
+      return new Response(null, { status: verified ? 204 : 401 });
+    });
+
+    await deliverWebhooks({ event: "score.updated", project: "Énergie solaire" });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(receivedBody).toEqual(
+      Buffer.from('{"event":"score.updated","project":"Énergie solaire"}'),
+    );
+    expect(getWebhook(id)?.consecutive_failures).toBe(0);
+    expect(getWebhook(id)?.last_triggered_at).toBeDefined();
+  });
+
   it.each([400, 401, 403, 404, 405, 409, 410, 422])(
     "does not retry a permanent HTTP %i rejection",
     async (status) => {
