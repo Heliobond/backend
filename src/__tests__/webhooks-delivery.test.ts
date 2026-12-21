@@ -1,3 +1,9 @@
+jest.mock("../lib/webhook-store", () =>
+  jest
+    .requireActual<typeof import("./fixtures/webhook-store")>("./fixtures/webhook-store")
+    .createWebhookTestStore(),
+);
+
 /**
  * Webhook delivery hardening (#864): permanent 4xx responses are not retried,
  * each attempt has a fetch timeout, and fan-out is capped.
@@ -35,8 +41,8 @@ const originalFetch = global.fetch;
 const fetchMock = jest.fn() as jest.MockedFunction<typeof fetch>;
 const createdIds: string[] = [];
 
-function register(maxRetries = 3): string {
-  const wh = registerWebhook("https://example.com/hook", SECRET, maxRetries, 0);
+async function register(maxRetries = 3): Promise<string> {
+  const wh = await registerWebhook("https://example.com/hook", SECRET, maxRetries, 0);
   createdIds.push(wh.id);
   return wh.id;
 }
@@ -49,8 +55,8 @@ beforeAll(() => {
   global.fetch = fetchMock;
 });
 
-afterEach(() => {
-  for (const id of createdIds.splice(0)) removeWebhook(id);
+afterEach(async () => {
+  for (const id of createdIds.splice(0)) await removeWebhook(id);
   fetchMock.mockReset();
 });
 
@@ -61,7 +67,7 @@ afterAll(() => {
 
 describe("deliverWebhooks", () => {
   it("delivers a signature a receiver can verify against the exact UTF-8 body", async () => {
-    const id = register(0);
+    const id = await register(0);
     let receivedBody: Buffer | undefined;
     fetchMock.mockImplementation(async (url, init) => {
       const request = new Request(url, init);
@@ -81,35 +87,35 @@ describe("deliverWebhooks", () => {
     expect(receivedBody).toEqual(
       Buffer.from('{"event":"score.updated","project":"Énergie solaire"}'),
     );
-    expect(getWebhook(id)?.consecutive_failures).toBe(0);
-    expect(getWebhook(id)?.last_triggered_at).toBeDefined();
+    expect((await getWebhook(id))?.consecutive_failures).toBe(0);
+    expect((await getWebhook(id))?.last_triggered_at).toBeDefined();
   });
 
   it.each([400, 401, 403, 404, 405, 409, 410, 422])(
     "does not retry a permanent HTTP %i rejection",
     async (status) => {
-      const id = register(3);
+      const id = await register(3);
       fetchMock.mockImplementation(() => respond(status));
 
       await deliverWebhooks({ event: "test" });
 
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(getWebhook(id)?.consecutive_failures).toBe(1);
+      expect((await getWebhook(id))?.consecutive_failures).toBe(1);
     },
   );
 
   it.each([408, 429, 503])("retries transient HTTP %i up to max_retries", async (status) => {
-    const id = register(3);
+    const id = await register(3);
     fetchMock.mockImplementation(() => respond(status));
 
     await deliverWebhooks({ event: "test" });
 
     expect(fetchMock).toHaveBeenCalledTimes(4);
-    expect(getWebhook(id)?.consecutive_failures).toBe(1);
+    expect((await getWebhook(id))?.consecutive_failures).toBe(1);
   });
 
   it("treats redirects as failed deliveries and does not follow them", async () => {
-    const id = register(3);
+    const id = await register(3);
     fetchMock.mockResolvedValue(
       new Response(null, { status: 307, headers: { Location: "https://example.org/hook" } }),
     );
@@ -118,11 +124,11 @@ describe("deliverWebhooks", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][1]?.redirect).toBe("manual");
-    expect(getWebhook(id)?.consecutive_failures).toBe(1);
+    expect((await getWebhook(id))?.consecutive_failures).toBe(1);
   });
 
   it.each([200, 404])("cancels the unused HTTP %i response body", async (status) => {
-    register(0);
+    await register(0);
     const cancel = jest.fn();
     fetchMock.mockResolvedValue(new Response(new ReadableStream({ cancel }), { status }));
 
@@ -132,8 +138,8 @@ describe("deliverWebhooks", () => {
   });
 
   it("records success and resets the failure counter", async () => {
-    const id = register(3);
-    const stored = getWebhook(id);
+    const id = await register(3);
+    const stored = await getWebhook(id);
     if (!stored) throw new Error("webhook was not registered");
     stored.consecutive_failures = 2;
     fetchMock.mockImplementation(() => respond(204));
@@ -146,7 +152,7 @@ describe("deliverWebhooks", () => {
   });
 
   it("passes an AbortSignal to fetch", async () => {
-    register(0);
+    await register(0);
     fetchMock.mockImplementation(() => respond(200));
 
     await deliverWebhooks({ event: "test" });
@@ -156,7 +162,7 @@ describe("deliverWebhooks", () => {
   });
 
   it("aborts an attempt that exceeds the delivery timeout", async () => {
-    const id = register(0);
+    const id = await register(0);
     fetchMock.mockImplementation(
       (_url, init) =>
         new Promise<Response>((_resolve, reject) => {
@@ -170,14 +176,14 @@ describe("deliverWebhooks", () => {
 
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(getWebhook(id)?.consecutive_failures).toBe(1);
+    expect((await getWebhook(id))?.consecutive_failures).toBe(1);
   });
 
   it.each([204, 503])(
     "keeps a stale registration deleted when in-flight delivery returns HTTP %i",
     async (status) => {
-      const id = register(0);
-      const webhook = getWebhook(id);
+      const id = await register(0);
+      const webhook = await getWebhook(id);
       if (!webhook) throw new Error("webhook was not registered");
       webhook.created_at = new Date(Date.now() - 120_000).toISOString();
 
@@ -196,15 +202,15 @@ describe("deliverWebhooks", () => {
       await fetchStarted;
       try {
         expect(getWebhookDeliveryQueueStats()).toEqual({ active: 1, queued: 0 });
-        cleanupStaleWebhooks();
-        expect(getWebhook(id)).toBeUndefined();
+        await cleanupStaleWebhooks();
+        expect(await getWebhook(id)).toBeUndefined();
         expect(getWebhookDeliveryQueueStats()).toEqual({ active: 1, queued: 0 });
       } finally {
         finishFetch(new Response(null, { status }));
         await delivery;
       }
 
-      expect(getWebhook(id)).toBeUndefined();
+      expect(await getWebhook(id)).toBeUndefined();
       expect(getWebhookDeliveryQueueStats()).toEqual({ active: 0, queued: 0 });
       await deliverWebhooks({ event: "next" });
       expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -212,7 +218,7 @@ describe("deliverWebhooks", () => {
   );
 
   it("caps the number of concurrent deliveries", async () => {
-    for (let i = 0; i < 5; i++) register(0);
+    for (let i = 0; i < 5; i++) await register(0);
 
     let inFlight = 0;
     let maxInFlight = 0;

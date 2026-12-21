@@ -1,3 +1,5 @@
+import { Client } from "pg";
+import { Address, nativeToScVal, StrKey, xdr } from "@stellar/stellar-sdk";
 import { EventIndexer, indexer } from "../lib/indexer";
 import { pool } from "../lib/db";
 import { config } from "../config";
@@ -113,6 +115,62 @@ describe("event persistence", () => {
   });
 });
 
+it("persists each vault XDR event with its position, owner and exact amounts", async () => {
+  const vault = Buffer.alloc(32, 1);
+  const investor = StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 2));
+  cfg.INVESTMENT_VAULT_CONTRACT_ID = StrKey.encodeContract(vault);
+  const makeEvent = (name: string, data: Record<string, bigint>, contract = vault) =>
+    new xdr.ContractEvent({
+      ext: new xdr.ExtensionPointV0(),
+      contractId: new xdr.ContractId(contract),
+      type: xdr.ContractEventType.contract,
+      body: new xdr.ContractEventBodyV0(
+        new xdr.ContractEventV0({
+          topics: [nativeToScVal(name, { type: "symbol" }), Address.fromString(investor).toScVal()],
+          data: nativeToScVal(data, { type: "i128" }),
+        }),
+      ),
+    });
+  const first = makeEvent("withdraw_queued", { usdc_owed: 9007199254740993n, shares_burned: 7n });
+  const second = makeEvent("withdraw_queued", { usdc_owed: 8n, shares_burned: 7n });
+  const claim = makeEvent("withdraw_claimed", { usdc_paid: 8n, claim_index: 1n });
+  const foreign = makeEvent(
+    "withdraw_queued",
+    { usdc_owed: 2n, shares_burned: 1n },
+    Buffer.alloc(32, 3),
+  );
+  const client = {
+    getTransaction: jest.fn().mockResolvedValue({
+      createdAt: 123,
+      source: ADDRESS,
+      events: {
+        contractEventsXdr: [
+          [first, foreign],
+          [second, claim],
+        ],
+      },
+      diagnosticEvents: [first, second, claim],
+    }),
+  };
+
+  await (indexer as any).processTransaction(client, "tx", 9);
+  expect(query.mock.calls.map(([, params]) => params.slice(0, 8))).toEqual([
+    [9, "tx", 0, "WithdrawQueued", investor, "9007199254740993", "7", 123000],
+    [9, "tx", 2, "WithdrawQueued", investor, "8", "7", 123000],
+    [9, "tx", 3, "WithdrawClaimed", investor, "8", "0", 123000],
+  ]);
+});
+
+it("retains exact large vault amounts in the portfolio event cache", async () => {
+  const amount = 9007199254740993n;
+  const client = txWith("deposit", { amount, shares: amount + 2n });
+
+  await (indexer as any).processTransaction(client, "large-deposit", 9);
+  expect(indexer.getEventsByAddress(ADDRESS)).toEqual([
+    expect.objectContaining({ amount: "9007199254740993", shares: "9007199254740995" }),
+  ]);
+});
+
 describe("poll() cursor", () => {
   beforeEach(() => {
     mockClient.getLatestLedger.mockResolvedValue({ sequence: 500 });
@@ -123,7 +181,7 @@ describe("poll() cursor", () => {
     query.mockResolvedValueOnce({ rows: [{ last_ledger: "300" }] });
     await indexer.poll();
     expect(mockClient.getEvents).toHaveBeenCalledWith(
-      expect.objectContaining({ startLedger: 300 }),
+      expect.objectContaining({ startLedger: 301 }),
     );
     const save = query.mock.calls.find(([sql]) => sql.includes("INSERT INTO indexer_cursor"));
     expect(save?.[1]).toEqual([SOURCE, 500]);
@@ -172,6 +230,29 @@ describe("poll() cursor", () => {
     query.mockResolvedValueOnce({ rows: [{ last_ledger: "300" }] });
     await expect(indexer.getIndexedThroughLedger()).resolves.toBe(300);
     expect(query.mock.calls.at(-1)?.[1]).toEqual([SOURCE]);
+  });
+
+  it("retries an unavailable transaction in the only new ledger before advancing", async () => {
+    query.mockResolvedValue({ rows: [{ last_ledger: "499" }] });
+    mockClient.getEvents.mockResolvedValue({
+      events: [{ txHash: "tx1", ledger: 500, contractId: "vault-a" }],
+    });
+    mockClient.getTransaction.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      source: ADDRESS,
+      events: [{ type: "deposit", amount: "1", shares: "2" }],
+    });
+
+    await indexer.poll();
+    expect(indexer.getStore().cursor).toBe(499);
+    expect(query.mock.calls.some(([sql]) => sql.includes("INSERT INTO indexer_cursor"))).toBe(
+      false,
+    );
+    await indexer.poll();
+    expect(mockClient.getEvents).toHaveBeenCalledTimes(2);
+    expect(mockClient.getEvents).toHaveBeenLastCalledWith(
+      expect.objectContaining({ startLedger: 500 }),
+    );
+    expect(indexer.getStore().cursor).toBe(500);
   });
 
   it("backfills from the configured start ledger when nothing is persisted", async () => {
@@ -244,7 +325,15 @@ describe("getPendingWithdrawals()", () => {
     });
     expect(await indexer.getPendingWithdrawals(` ${ADDRESS} `, null, 10)).toEqual({
       withdrawals: [
-        { ledger: 9, tx_hash: "q1", address: ADDRESS, usdc: "12.5", shares: "5", ts: 77 },
+        {
+          ledger: 9,
+          tx_hash: "q1",
+          event_index: 0,
+          address: ADDRESS,
+          usdc: "12.5",
+          shares: "5",
+          ts: 77,
+        },
       ],
       next_cursor: null,
     });
@@ -284,7 +373,7 @@ describe("getPendingWithdrawals()", () => {
       ],
     });
     const first = await indexer.getPendingWithdrawals(ADDRESS, null, 1);
-    expect(first.withdrawals.map((item) => item.usdc)).toEqual(["12"]);
+    expect(first.withdrawals).toEqual([expect.objectContaining({ usdc: "12", event_index: 2 })]);
     expect(first.next_cursor).not.toBeNull();
 
     query.mockResolvedValueOnce({
@@ -301,7 +390,7 @@ describe("getPendingWithdrawals()", () => {
       ],
     });
     const second = await indexer.getPendingWithdrawals(ADDRESS, first.next_cursor, 1);
-    expect(second.withdrawals.map((item) => item.usdc)).toEqual(["10"]);
+    expect(second.withdrawals).toEqual([expect.objectContaining({ usdc: "10", event_index: 1 })]);
     expect(second.next_cursor).toBeNull();
     expect(query.mock.calls[1][1]).toEqual([ADDRESS, SOURCE, 78, "q1", 2, 2]);
     expect(query.mock.calls[1][0]).toContain(
@@ -318,6 +407,45 @@ describe("getPendingWithdrawals()", () => {
     });
     expect(query).not.toHaveBeenCalled();
   });
+});
+
+const testWithPostgres = process.env.TEST_INDEXER_DATABASE_URL ? it : it.skip;
+
+testWithPostgres("reconciles equal-share rows in event order on PostgreSQL", async () => {
+  const database = new Client({ connectionString: process.env.TEST_INDEXER_DATABASE_URL });
+  await database.connect();
+  try {
+    await database.query(`
+      CREATE TEMP TABLE vault_events (
+        ledger bigint, tx_hash text, event_index integer, type text,
+        address text, usdc numeric, shares numeric, ts bigint, source_key text
+      )
+    `);
+    await database.query(
+      `
+      INSERT INTO vault_events VALUES
+        (5, 'queued', 2, 'WithdrawQueued', $1, 10, 7, 100, $2),
+        (5, 'queued', 1, 'WithdrawQueued', $1, 10, 7, 100, $2),
+        (5, 'queued', 0, 'WithdrawQueued', $1, 10, 7, 100, $2),
+        (6, 'claimed', 0, 'WithdrawClaimed', $1, 10, 0, 200, $2)
+    `,
+      [ADDRESS, SOURCE],
+    );
+    query.mockImplementation((sql, params) => database.query(sql, params));
+    for (const switchValue of ["on", "off"]) {
+      await database.query(
+        switchValue === "on" ? "SET enable_sort TO on" : "SET enable_sort TO off",
+      );
+      const first = await indexer.getPendingWithdrawals(ADDRESS, null, 1);
+      expect(first.withdrawals.map(({ event_index }) => event_index)).toEqual([2]);
+      expect(first.next_cursor).not.toBeNull();
+      const second = await indexer.getPendingWithdrawals(ADDRESS, first.next_cursor, 1);
+      expect(second.withdrawals.map(({ event_index }) => event_index)).toEqual([1]);
+      expect(second.next_cursor).toBeNull();
+    }
+  } finally {
+    await database.end();
+  }
 });
 
 it("isolates persisted cursors, event reads, and pagination across configured sources", async () => {
