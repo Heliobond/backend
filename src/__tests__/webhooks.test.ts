@@ -1,3 +1,7 @@
+jest.mock("../lib/webhook-store", () =>
+  require("./fixtures/webhook-store").createWebhookTestStore(),
+);
+
 import request from "supertest";
 import express, { Express } from "express";
 import webhooksRouter from "../routes/webhooks";
@@ -142,14 +146,14 @@ describe("webhooks routes", () => {
 describe("cleanupStaleWebhooks", () => {
   const createdIds: string[] = [];
 
-  afterEach(() => {
+  afterEach(async () => {
     for (const id of createdIds.splice(0)) {
-      removeWebhook(id);
+      await removeWebhook(id);
     }
   });
 
-  function registerOld(): string {
-    const wh = registerWebhook("https://example.com/stale", "my-super-secret-key");
+  async function registerOld(): Promise<string> {
+    const wh = await registerWebhook("https://example.com/stale", "my-super-secret-key");
     createdIds.push(wh.id);
     return wh.id;
   }
@@ -158,71 +162,73 @@ describe("cleanupStaleWebhooks", () => {
     return new Date(Date.now() - config.WEBHOOK_STALE_THRESHOLD_MS - 1000).toISOString();
   }
 
-  it("removes a webhook that never delivered once it passes the threshold", () => {
-    const id = registerOld();
-    const stored = getWebhook(id);
+  it("removes a webhook that never delivered once it passes the threshold", async () => {
+    const id = await registerOld();
+    const stored = await getWebhook(id);
     if (!stored) throw new Error("webhook was not registered");
     stored.created_at = staleDate();
 
-    cleanupStaleWebhooks();
+    await cleanupStaleWebhooks();
 
-    expect(getWebhook(id)).toBeUndefined();
+    expect(await getWebhook(id)).toBeUndefined();
   });
 
-  it("keeps a recently created webhook that never delivered", () => {
-    const id = registerOld();
+  it("keeps a recently created webhook that never delivered", async () => {
+    const id = await registerOld();
 
-    cleanupStaleWebhooks();
+    await cleanupStaleWebhooks();
 
-    expect(getWebhook(id)).toBeDefined();
+    expect(await getWebhook(id)).toBeDefined();
   });
 
-  it("removes a once-working webhook that went quiet past the threshold", () => {
-    const id = registerOld();
-    const stored = getWebhook(id);
+  it("removes a once-working webhook that went quiet past the threshold", async () => {
+    const id = await registerOld();
+    const stored = await getWebhook(id);
     if (!stored) throw new Error("webhook was not registered");
     stored.last_triggered_at = staleDate();
 
-    cleanupStaleWebhooks();
+    await cleanupStaleWebhooks();
 
-    expect(getWebhook(id)).toBeUndefined();
+    expect(await getWebhook(id)).toBeUndefined();
   });
 
-  it("keeps a webhook that delivered recently", () => {
-    const id = registerOld();
-    const stored = getWebhook(id);
+  it("keeps a webhook that delivered recently", async () => {
+    const id = await registerOld();
+    const stored = await getWebhook(id);
     if (!stored) throw new Error("webhook was not registered");
     stored.last_triggered_at = new Date().toISOString();
 
-    cleanupStaleWebhooks();
+    await cleanupStaleWebhooks();
 
-    expect(getWebhook(id)).toBeDefined();
+    expect(await getWebhook(id)).toBeDefined();
   });
 
-  it("drops a webhook after the consecutive failure cap", () => {
-    const id = registerOld();
-    const stored = getWebhook(id);
+  it("drops a webhook after the consecutive failure cap", async () => {
+    const id = await registerOld();
+    const stored = await getWebhook(id);
     if (!stored) throw new Error("webhook was not registered");
     stored.consecutive_failures = WEBHOOK_MAX_CONSECUTIVE_FAILURES;
 
-    cleanupStaleWebhooks();
+    await cleanupStaleWebhooks();
 
-    expect(getWebhook(id)).toBeUndefined();
+    expect(await getWebhook(id)).toBeUndefined();
   });
 
-  it("evicts the oldest webhook when the store is at capacity", () => {
-    const oldestBefore = listWebhooks()[0]?.id;
-    const before = listWebhooks().length;
-    const first = registerOld();
+  it("evicts the oldest webhook when the store is at capacity", async () => {
+    const oldestBefore = (await listWebhooks())[0]?.id;
+    const before = (await listWebhooks()).length;
+    const first = await registerOld();
     for (let i = 0; i < WEBHOOK_MAX_STORE_SIZE - before; i++) {
-      createdIds.push(registerWebhook("https://example.com/fill", "my-super-secret-key").id);
+      createdIds.push(
+        (await registerWebhook("https://example.com/fill", "my-super-secret-key")).id,
+      );
     }
 
-    expect(listWebhooks().length).toBe(WEBHOOK_MAX_STORE_SIZE);
+    expect((await listWebhooks()).length).toBe(WEBHOOK_MAX_STORE_SIZE);
     if (oldestBefore) {
-      expect(getWebhook(oldestBefore)).toBeUndefined();
+      expect(await getWebhook(oldestBefore)).toBeUndefined();
     } else {
-      expect(getWebhook(first)).toBeUndefined();
+      expect(await getWebhook(first)).toBeUndefined();
     }
   });
 });

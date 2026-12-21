@@ -12,6 +12,7 @@ import portfolioRouter from "./routes/portfolio";
 import rolesRouter from "./routes/roles";
 import batchRouter from "./routes/batch";
 import webhooksRouter from "./routes/webhooks";
+import { startWebhookCleanup, stopWebhookCleanup } from "./lib/webhooks";
 import historyRouter from "./routes/history";
 import priceHistoryRouter from "./routes/priceHistory";
 import panelsRouter from "./routes/panels";
@@ -686,6 +687,7 @@ function bootstrap(): void {
 
     // Real-time score updates over WebSocket (ws://<host>/ws)
     attachWebSocketServer(httpServer);
+    startWebhookCleanup();
     return httpServer;
   })();
 
@@ -766,6 +768,7 @@ function bootstrap(): void {
     const steps = createShutdownSteps({
       // 1. Stop cron scheduling so no new job is produced.
       stopCronScheduling: async () => {
+        stopWebhookCleanup();
         logger.info(`[shutdown] stopping ${cronTasks.length} cron jobs…`);
         await Promise.all(cronTasks.map(async (task) => task.stop()));
         logger.info("[shutdown] cron jobs stopped");

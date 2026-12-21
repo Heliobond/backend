@@ -74,7 +74,7 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
       typeof retry_delay_ms === "number" && retry_delay_ms >= 0 ? Math.floor(retry_delay_ms) : 2000;
 
     const owner = getOwner(req);
-    const wh = registerWebhook(validatedUrl, secret, maxRetries, retryDelay, owner);
+    const wh = await registerWebhook(validatedUrl, secret, maxRetries, retryDelay, owner);
     res.status(201).json({
       id: wh.id,
       url: wh.url,
@@ -87,21 +87,23 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
   }
 });
 
-router.get("/", (req: Request, res: Response) => {
+router.get("/", async (req: Request, res: Response) => {
   const owner = getOwner(req);
-  const list = listWebhooks(owner).map(({ id, url, max_retries, retry_delay_ms, created_at }) => ({
-    id,
-    url,
-    max_retries,
-    retry_delay_ms,
-    created_at,
-  }));
+  const list = (await listWebhooks(owner)).map(
+    ({ id, url, max_retries, retry_delay_ms, created_at }) => ({
+      id,
+      url,
+      max_retries,
+      retry_delay_ms,
+      created_at,
+    }),
+  );
   res.json({ webhooks: list });
 });
 
-router.get("/:id", (req: Request, res: Response) => {
+router.get("/:id", async (req: Request, res: Response) => {
   const owner = getOwner(req);
-  const wh = getWebhook(String(req.params["id"]));
+  const wh = await getWebhook(String(req.params["id"]));
   if (!wh || (owner && wh.owner && wh.owner !== owner)) {
     res.status(404).json(errorBody("not_found", "Webhook not found"));
     return;
@@ -115,15 +117,10 @@ router.get("/:id", (req: Request, res: Response) => {
   });
 });
 
-router.delete("/:id", (req: Request, res: Response) => {
+router.delete("/:id", async (req: Request, res: Response) => {
   const owner = getOwner(req);
   const id = String(req.params["id"]);
-  const wh = getWebhook(id);
-  if (!wh || (owner && wh.owner && wh.owner !== owner)) {
-    res.status(404).json(errorBody("not_found", "Webhook not found"));
-    return;
-  }
-  const removed = removeWebhook(id);
+  const removed = await removeWebhook(id, owner);
   if (!removed) {
     res.status(404).json(errorBody("not_found", "Webhook not found"));
     return;
