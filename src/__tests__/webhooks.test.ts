@@ -1,5 +1,7 @@
 jest.mock("../lib/webhook-store", () =>
-  require("./fixtures/webhook-store").createWebhookTestStore(),
+  jest
+    .requireActual<typeof import("./fixtures/webhook-store")>("./fixtures/webhook-store")
+    .createWebhookTestStore(),
 );
 
 import request from "supertest";
