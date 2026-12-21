@@ -34,6 +34,7 @@ jest.mock("../lib/registry", () => ({
 // real validation path returns structured errors, which an auto-mock router
 // would bypass (requests would fall through to the error handler).
 jest.mock("../lib/scoring");
+jest.mock("../lib/webhook-store", () => ({ getWebhook: jest.fn().mockResolvedValue(undefined) }));
 // Keep the real config (getHealth needs the RPC pool settings) and only
 // override the admin key.
 jest.mock("../config", () => {
