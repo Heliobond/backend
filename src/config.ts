@@ -257,6 +257,9 @@ export type AppConfig = typeof config;
 export function validateRequiredEnv(): void {
   requireEnv("ADMIN_SECRET_KEY");
   requireEnv("PROJECT_REGISTRY_CONTRACT_ID");
+  if (process.env.VAULT_EVENT_INDEXER_ENABLED === "true") {
+    requireEnv("INVESTMENT_VAULT_CONTRACT_ID");
+  }
   // Read the raw value rather than config.STELLAR_NETWORK: the config object is
   // built once at import time and coerces unknown values to the default, so
   // validating it would never see a bad value.

@@ -13,6 +13,19 @@ describe("Environment Config Module (Issue #272)", () => {
   });
 
   describe("validateRequiredEnv & initEnv", () => {
+    it("requires a vault contract when persisted indexing is enabled", () => {
+      process.env.ADMIN_SECRET_KEY = "test-admin-key";
+      process.env.PROJECT_REGISTRY_CONTRACT_ID = "test-registry";
+      process.env.VAULT_EVENT_INDEXER_ENABLED = "true";
+      delete process.env.INVESTMENT_VAULT_CONTRACT_ID;
+
+      expect(() => validateRequiredEnv()).toThrow(/INVESTMENT_VAULT_CONTRACT_ID/);
+
+      process.env.INVESTMENT_VAULT_CONTRACT_ID = "test-vault";
+      expect(() => validateRequiredEnv()).not.toThrow();
+    });
+
+
     it("valid config -> loads successfully when required env vars are present", () => {
       process.env.ADMIN_SECRET_KEY = "test-secret-key";
       process.env.PROJECT_REGISTRY_CONTRACT_ID = "C1234567890";
