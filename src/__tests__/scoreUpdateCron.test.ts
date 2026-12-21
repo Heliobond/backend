@@ -87,7 +87,9 @@ jest.mock("../config", () => ({
   },
 }));
 
-import { recordScoreHistory } from "../lib/history";
+import { sendAlertIfSignificant } from "../lib/email";
+import { broadcastScoreUpdate } from "../lib/websocket";
+import { getHistory, recordScoreHistory } from "../lib/history";
 import { triggerWebhooks } from "../lib/webhooks";
 import { runHourlyScoreUpdate } from "../lib/scoreUpdateCron";
 import { resetIdempotencyState } from "../lib/scoreService";
@@ -146,6 +148,22 @@ describe("runHourlyScoreUpdate (cron job execution flow)", () => {
     expect(recordCronRun).toHaveBeenCalledWith("score-update", "success");
   });
 
+  it("counts a confirmed update as successful and broadcasts even when the alert fails", async () => {
+    jest.mocked(getTotalProjects).mockResolvedValueOnce(1);
+    jest.mocked(getHistory).mockReturnValueOnce([
+      { project_id: 1, credit_quality: 50, green_impact: 60, timestamp: 1 },
+      { project_id: 1, credit_quality: 85, green_impact: 70, timestamp: 2 },
+    ]);
+    jest.mocked(sendAlertIfSignificant).mockRejectedValueOnce(new Error("email unavailable"));
+
+    await runHourlyScoreUpdate();
+
+    expect(sendAlertIfSignificant).toHaveBeenCalled();
+    expect(markFailed).not.toHaveBeenCalled();
+    expect(broadcastScoreUpdate).toHaveBeenCalledWith(expect.objectContaining({ project_id: 1 }));
+    expect(recordCronRun).toHaveBeenCalledWith("score-update", "success");
+  });
+
   it("isolates a per-project failure without aborting the rest of the batch", async () => {
     (getTotalProjects as jest.Mock).mockResolvedValue(3);
     (updateImpactScore as jest.Mock)
@@ -156,7 +174,7 @@ describe("runHourlyScoreUpdate (cron job execution flow)", () => {
     await runHourlyScoreUpdate();
 
     expect(updateImpactScore).toHaveBeenCalledTimes(3);
-    expect(markFailed).toHaveBeenCalledWith(2);
+    expect(markFailed).toHaveBeenCalledWith(2, expect.any(String));
     // Not all projects failed, so it records success (below failure threshold config)
     expect(recordCronRun).toHaveBeenCalledWith("score-update", "success");
   });
@@ -242,7 +260,7 @@ describe("runHourlyScoreUpdate (cron job execution flow)", () => {
 
       await runHourlyScoreUpdate();
 
-      expect(markFailed).not.toHaveBeenCalledWith(2);
+      expect(markFailed).not.toHaveBeenCalledWith(2, expect.any(String));
       // 2 submissions succeeded, 1 skipped, 0 failed. The "ALL projects failed"
       // path must NOT fire.
       expect(recordCronRun).toHaveBeenCalledWith("score-update", "success");
@@ -258,7 +276,7 @@ describe("runHourlyScoreUpdate (cron job execution flow)", () => {
 
       await runHourlyScoreUpdate();
 
-      expect(markFailed).not.toHaveBeenCalledWith(1);
+      expect(markFailed).not.toHaveBeenCalledWith(1, expect.any(String));
       expect(recordCronRun).toHaveBeenCalledWith("score-update", "success");
       expect(await readCounter("deleted")).toBe(before + 1);
     });

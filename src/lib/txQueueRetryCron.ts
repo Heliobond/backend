@@ -1,18 +1,18 @@
-import { getSolarData } from "./iot";
-import { fetchSatelliteWithFallback } from "./satellite-sources";
-import { computeScores } from "./scoring";
+import { evaluateScoreInputs } from "./scoreService";
+import { withProjectLock } from "./request-queue";
 import { updateImpactScore, DuplicateSubmissionError } from "./registry";
 import { generateIdempotencyKey, checkIdempotency, removeIdempotencyKey } from "./idempotency";
 import {
   getQueueSize,
   getQueueSnapshot,
+  isCurrentQueueItem,
   remove,
   incrementRetry,
   hasExceededMaxRetries,
+  moveToDeadLetter,
 } from "./tx-queue";
 import { isRpcAvailable } from "./stellar";
 import { logger } from "./logger";
-import { config } from "../config";
 
 /**
  * Core logic for the tx-queue retry cron job. Extracted from src/index.ts
@@ -39,7 +39,10 @@ export async function runTxQueueRetry(): Promise<void> {
 
   // Read max retries from config instead of hardcoding
   const maxRetries = parseInt(process.env.TX_QUEUE_MAX_RETRIES ?? "10", 10);
-  const processed: number[] = [];
+  const succeeded: number[] = [];
+  const duplicates: number[] = [];
+  let skipped = 0;
+  const exhausted: { projectId: number; reason: string }[] = [];
 
   // Snapshot the queue once and make a single pass over it. Each item gets
   // at most one attempt per cron tick: on success (or a detected duplicate)
@@ -51,63 +54,78 @@ export async function runTxQueueRetry(): Promise<void> {
   // duplicate, or once they've exceeded MAX_RETRIES — never merely because
   // an attempt was made (see #532).
   for (const item of getQueueSnapshot()) {
-    try {
-      const solar = getSolarData(item.projectId);
-      const satellite = await fetchSatelliteWithFallback(item.projectId);
-      const fresh = computeScores({ solar, satellite });
-
-      // Generate an idempotency key for this retry so a queued transaction
-      // that was already submitted on-chain is not double-submitted.
+    await withProjectLock(item.projectId, async () => {
+      if (!isCurrentQueueItem(item)) return;
       const idempotencyKey = generateIdempotencyKey(item.projectId);
-      const { isDuplicate } = checkIdempotency(idempotencyKey);
-      if (isDuplicate) {
-        logger.info(
-          `[cron] tx-queue: project ${item.projectId} skipped — already submitted this hour (key=${idempotencyKey})`,
-        );
-        remove(item.projectId);
-        processed.push(item.projectId);
-      } else {
-        const tx_hash = await updateImpactScore(
-          item.projectId,
-          fresh.credit_quality,
-          fresh.green_impact,
-          idempotencyKey,
-        );
-        remove(item.projectId);
-        processed.push(item.projectId);
-        logger.info(
-          `[cron] tx-queue: project ${item.projectId} retried successfully tx=${tx_hash}`,
-        );
-      }
-    } catch (err) {
-      if (err instanceof DuplicateSubmissionError) {
-        // Belt-and-suspenders: also catch if DuplicateSubmissionError bubbles up.
-        logger.info(
-          `[cron] tx-queue: project ${item.projectId} skipped (duplicate): ${err.message}`,
-        );
-        remove(item.projectId);
-        processed.push(item.projectId);
-      } else {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        removeIdempotencyKey(generateIdempotencyKey(item.projectId));
-        incrementRetry(item.projectId, errMsg);
-
-        if (hasExceededMaxRetries(item.projectId)) {
-          logger.error(
-            `[cron] tx-queue: project ${item.projectId} exceeded max retries (${maxRetries}), dropping`,
+      let reservedKey = false;
+      try {
+        // Generate an idempotency key for this retry so a queued transaction
+        // that was already submitted on-chain is not double-submitted.
+        const { isDuplicate } = checkIdempotency(idempotencyKey);
+        if (isDuplicate) {
+          logger.info(
+            `[cron] tx-queue: project ${item.projectId} skipped — already submitted this hour (key=${idempotencyKey})`,
           );
           remove(item.projectId);
-          processed.push(item.projectId);
+          duplicates.push(item.projectId);
         } else {
-          logger.warn(
-            `[cron] tx-queue: project ${item.projectId} retry failed (attempt ${item.retryCount}), will retry`,
+          reservedKey = true;
+          const evaluation = await evaluateScoreInputs(item.projectId);
+          if ("reason" in evaluation) {
+            logger.info(`[cron] tx-queue: project ${item.projectId} skipped: ${evaluation.reason}`);
+            removeIdempotencyKey(idempotencyKey);
+            skipped++;
+            return;
+          }
+          const fresh = evaluation.scores;
+          const tx_hash = await updateImpactScore(
+            item.projectId,
+            fresh.credit_quality,
+            fresh.green_impact,
+            idempotencyKey,
+          );
+          remove(item.projectId);
+          succeeded.push(item.projectId);
+          logger.info(
+            `[cron] tx-queue: project ${item.projectId} retried successfully tx=${tx_hash}`,
           );
         }
+      } catch (err) {
+        if (err instanceof DuplicateSubmissionError) {
+          // Belt-and-suspenders: also catch if DuplicateSubmissionError bubbles up.
+          logger.info(
+            `[cron] tx-queue: project ${item.projectId} skipped (duplicate): ${err.message}`,
+          );
+          remove(item.projectId);
+          duplicates.push(item.projectId);
+        } else {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (reservedKey) removeIdempotencyKey(idempotencyKey);
+          incrementRetry(item.projectId, errMsg);
+
+          if (hasExceededMaxRetries(item.projectId)) {
+            logger.error(
+              `[cron] tx-queue: project ${item.projectId} exceeded max retries (${maxRetries}), moving to dead-letter`,
+            );
+            // Move to dead-letter rather than silently dropping so operators
+            // retain the structured project, attempt and last-error record and
+            // can trigger an explicit replay (#1055).
+            moveToDeadLetter(item.projectId);
+            exhausted.push({ projectId: item.projectId, reason: errMsg });
+          } else {
+            logger.warn(
+              `[cron] tx-queue: project ${item.projectId} retry failed (attempt ${item.retryCount}), will retry`,
+            );
+          }
+        }
       }
-    }
+    });
   }
 
-  if (processed.length > 0) {
-    logger.info(`[cron] tx-queue: successfully retried ${processed.length} transactions`);
+  logger.info(
+    `[cron] tx-queue: run complete — succeeded=${succeeded.length} duplicates=${duplicates.length} exhausted=${exhausted.length} skipped=${skipped}`,
+  );
+  if (exhausted.length > 0) {
+    logger.error(`[cron] tx-queue: exhausted items: ${JSON.stringify(exhausted)}`);
   }
 }

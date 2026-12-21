@@ -53,7 +53,7 @@ import { getSolarData } from "../lib/iot";
 import { fetchSatelliteWithFallback } from "../lib/satellite-sources";
 import { computeScores } from "../lib/scoring";
 import { updateImpactScore, DuplicateSubmissionError } from "../lib/registry";
-import { generateIdempotencyKey, checkIdempotency } from "../lib/idempotency";
+import { generateIdempotencyKey, checkIdempotency, removeIdempotencyKey } from "../lib/idempotency";
 import { isRpcAvailable } from "../lib/stellar";
 
 const mockGetSolarData = getSolarData as jest.MockedFunction<typeof getSolarData>;
@@ -140,6 +140,29 @@ describe("runTxQueueRetry", () => {
     expect(mockUpdateImpactScore).toHaveBeenCalledWith(1, 75, 72, "idempotency-key-1");
     expect(getQueueSize()).toBe(0); // removed after success
   });
+
+  it.each(["conservative-fallback", "cache", "stale"] as const)(
+    "retains a retry without submission or a reserved idempotency key for %s",
+    async (condition) => {
+      enqueue(1, 80, 70, "RPC unavailable");
+      mockIsRpcAvailable.mockReturnValue(true);
+      mockGetSolarData.mockReturnValue({
+        power_output_kw: 750, efficiency_pct: 75, max_power_kw: 1000, timestamp: Date.now(),
+      });
+      mockFetchSatelliteWithFallback.mockResolvedValue({
+        forest_density_pct: 50, ndvi_score: 0.5,
+        timestamp: Date.now() - (condition === "stale" ? 24 * 3600_000 : 0),
+        source: "test", dataSource: condition === "stale" ? "live" : condition,
+      });
+      mockGenerateIdempotencyKey.mockReturnValue("retry-key");
+      mockCheckIdempotency.mockReturnValue({ isDuplicate: false });
+      await runTxQueueRetry();
+
+      expect(mockUpdateImpactScore).not.toHaveBeenCalled();
+      expect(removeIdempotencyKey).toHaveBeenCalledWith("retry-key");
+      expect(getQueueSnapshot()[0]?.retryCount).toBe(0);
+    },
+  );
 
   it("skips and removes a transaction flagged as duplicate by idempotency check", async () => {
     enqueue(1, 80, 70, "RPC unavailable");

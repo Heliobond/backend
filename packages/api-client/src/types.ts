@@ -1327,13 +1327,52 @@ export interface paths {
       path?: never;
       cookie?: never;
     };
-    get?: never;
+    /** List applications owned by the authenticated wallet */
+    get: {
+      parameters: {
+        query?: {
+          limit?: number;
+          offset?: number;
+        };
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description Wallet-owned applications and pagination metadata */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": {
+              applications: components["schemas"]["CreatorApplication"][];
+              total: number;
+              offset: number;
+              limit: number;
+              hasMore: boolean;
+            };
+          };
+        };
+        /** @description Wallet authentication required */
+        401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
+      };
+    };
     put?: never;
     /** Submit a creator application */
     post: {
       parameters: {
         query?: never;
-        header?: never;
+        header?: {
+          /** @description Optional wallet-scoped idempotency key for safely retrying application submissions (#1002). */
+          "Idempotency-Key"?: string;
+        };
         path?: never;
         cookie?: never;
       };
@@ -1349,6 +1388,17 @@ export interface paths {
         };
       };
       responses: {
+        /** @description Idempotent replay returning the existing application for the same wallet, key, and payload */
+        200: {
+          headers: {
+            /** @description Present on a successful replay */
+            "Idempotent-Replayed"?: "true";
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["CreatorApplication"];
+          };
+        };
         /** @description Application submitted */
         201: {
           headers: {
@@ -1358,7 +1408,7 @@ export interface paths {
             "application/json": components["schemas"]["CreatorApplication"];
           };
         };
-        /** @description Invalid metadata or document URI */
+        /** @description Invalid metadata, document URI, or idempotency key */
         400: {
           headers: {
             [name: string]: unknown;
@@ -1367,6 +1417,117 @@ export interface paths {
         };
         /** @description Missing or invalid wallet authentication */
         401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
+        /** @description Idempotency key already used with different application metadata */
+        409: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
+      };
+    };
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/creators/applications/{id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Get creator application by id (#1004) */
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description Application details including registration readiness */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["CreatorApplication"];
+          };
+        };
+        /** @description Application belongs to another wallet */
+        403: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
+        /** @description Not found */
+        404: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/creators/applications/{id}/reconcile-whitelist": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Reconcile creator application whitelist status against registry (#1004) */
+    post: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description Reconciled application */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["CreatorApplication"];
+          };
+        };
+        /** @description Application belongs to another wallet */
+        403: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
+        /** @description Not found */
+        404: {
           headers: {
             [name: string]: unknown;
           };
@@ -1392,7 +1553,8 @@ export interface paths {
       parameters: {
         query?: {
           sequence?: string;
-          maturity_date?: number;
+          /** @description Unix seconds as a decimal u64 (0..18446744073709551615). Values are carried exactly; out-of-range or non-integer values return 400. */
+          maturity_date?: string;
         };
         header?: never;
         path: {
@@ -1402,12 +1564,25 @@ export interface paths {
       };
       requestBody?: never;
       responses: {
-        /** @description Unsigned create_project XDR (never signed server-side) */
+        /** @description Unsigned create_project XDR and preparation contract (#1005) */
         200: {
           headers: {
             [name: string]: unknown;
           };
-          content?: never;
+          content: {
+            "application/json": {
+              application_id?: string;
+              project_id?: number | null;
+              metadata_hash?: string;
+              metadata_uri?: string;
+              /** @description Exact decimal u64 echo of the encoded maturity_date */
+              maturity_date?: string;
+              unsigned_xdr?: string;
+              signed?: boolean;
+              prepared?: boolean;
+              preparation?: components["schemas"]["OnboardingTxPreparation"];
+            };
+          };
         };
         /** @description Application belongs to another wallet */
         403: {
@@ -1495,11 +1670,13 @@ export interface paths {
             /** @description Whitelister G... address; when set the response includes the unsigned set_whitelist XDR. */
             whitelister?: string;
             whitelister_sequence?: string;
+            /** @description set_whitelist valid_until (unix seconds, u64). Omitted or 0 = permanent whitelist. */
+            whitelist_valid_until?: string;
           };
         };
       };
       responses: {
-        /** @description Updated application; includes set_whitelist_tx on approval when a whitelister is supplied */
+        /** @description Updated application; includes set_whitelist_tx and set_whitelist_valid_until on approval when a whitelister is supplied */
         200: {
           headers: {
             [name: string]: unknown;
@@ -1520,8 +1697,127 @@ export interface paths {
           };
           content?: never;
         };
+        /** @description Another review changed the application while this one was in progress; nothing was applied */
+        409: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
+        /** @description Metadata pinning was unavailable or cancelled; the review can be retried */
+        503: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
+        /** @description Metadata pinning timed out; the review can be retried */
+        504: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
       };
     };
+    trace?: never;
+  };
+  "/admin/creators/applications/{id}/confirm-whitelist": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Confirm on-chain whitelisting for an application (#1004) */
+    post: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: {
+        content: {
+          "application/json": {
+            tx_hash?: string;
+            actor?: string;
+            note?: string;
+          };
+        };
+      };
+      responses: {
+        /** @description Application with confirmed whitelist and updated registration readiness */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["CreatorApplication"];
+          };
+        };
+        /** @description Not found */
+        404: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
+      };
+    };
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/admin/creators/applications/{id}/reconcile-whitelist": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Reconcile application whitelisting status against on-chain registry state (#1004) */
+    post: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description Reconciled application */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["CreatorApplication"];
+          };
+        };
+        /** @description Not found */
+        404: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content?: never;
+        };
+      };
+    };
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
     trace?: never;
   };
 }
@@ -1612,6 +1908,21 @@ export interface components {
       metadata_hash?: string | null;
       metadata_uri?: string | null;
       project_id?: number | null;
+      /** @enum {string} */
+      whitelist_status?: "unconfirmed" | "confirmed";
+      whitelist_confirmed?: boolean;
+      whitelist_confirmed_at?: string | null;
+      whitelist_tx_hash?: string | null;
+      ready_for_registration?: boolean;
+    };
+    OnboardingTxPreparation: {
+      prepared?: boolean;
+      simulation_required?: boolean;
+      resource_assembly_required?: boolean;
+      authorization_required?: boolean;
+      signing_required?: boolean;
+      steps?: string[];
+      instructions?: string;
     };
   };
   responses: never;

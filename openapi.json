@@ -310,6 +310,56 @@
           "project_id": {
             "type": "integer",
             "nullable": true
+          },
+          "whitelist_status": {
+            "type": "string",
+            "enum": [
+              "unconfirmed",
+              "confirmed"
+            ]
+          },
+          "whitelist_confirmed": {
+            "type": "boolean"
+          },
+          "whitelist_confirmed_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "whitelist_tx_hash": {
+            "type": "string",
+            "nullable": true
+          },
+          "ready_for_registration": {
+            "type": "boolean"
+          }
+        }
+      },
+      "OnboardingTxPreparation": {
+        "type": "object",
+        "properties": {
+          "prepared": {
+            "type": "boolean"
+          },
+          "simulation_required": {
+            "type": "boolean"
+          },
+          "resource_assembly_required": {
+            "type": "boolean"
+          },
+          "authorization_required": {
+            "type": "boolean"
+          },
+          "signing_required": {
+            "type": "boolean"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "instructions": {
+            "type": "string"
           }
         }
       }
@@ -1691,6 +1741,80 @@
       }
     },
     "/creators/applications": {
+      "get": {
+        "summary": "List applications owned by the authenticated wallet",
+        "tags": [
+          "Creators"
+        ],
+        "security": [
+          {
+            "WalletAddress": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Wallet-owned applications and pagination metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "applications",
+                    "total",
+                    "offset",
+                    "limit",
+                    "hasMore"
+                  ],
+                  "properties": {
+                    "applications": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/CreatorApplication"
+                      }
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "offset": {
+                      "type": "integer"
+                    },
+                    "limit": {
+                      "type": "integer"
+                    },
+                    "hasMore": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Wallet authentication required"
+          }
+        }
+      },
       "post": {
         "summary": "Submit a creator application",
         "tags": [
@@ -1699,6 +1823,19 @@
         "security": [
           {
             "WalletAddress": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "description": "Optional wallet-scoped idempotency key for safely retrying application submissions (#1002)."
           }
         ],
         "requestBody": {
@@ -1736,6 +1873,27 @@
           }
         },
         "responses": {
+          "200": {
+            "description": "Idempotent replay returning the existing application for the same wallet, key, and payload",
+            "headers": {
+              "Idempotent-Replayed": {
+                "description": "Present on a successful replay",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatorApplication"
+                }
+              }
+            }
+          },
           "201": {
             "description": "Application submitted",
             "content": {
@@ -1747,10 +1905,95 @@
             }
           },
           "400": {
-            "description": "Invalid metadata or document URI"
+            "description": "Invalid metadata, document URI, or idempotency key"
           },
           "401": {
             "description": "Missing or invalid wallet authentication"
+          },
+          "409": {
+            "description": "Idempotency key already used with different application metadata"
+          }
+        }
+      }
+    },
+    "/creators/applications/{id}": {
+      "get": {
+        "summary": "Get creator application by id (#1004)",
+        "tags": [
+          "Creators"
+        ],
+        "security": [
+          {
+            "WalletAddress": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Application details including registration readiness",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatorApplication"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Application belongs to another wallet"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/creators/applications/{id}/reconcile-whitelist": {
+      "post": {
+        "summary": "Reconcile creator application whitelist status against registry (#1004)",
+        "tags": [
+          "Creators"
+        ],
+        "security": [
+          {
+            "WalletAddress": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reconciled application",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatorApplication"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Application belongs to another wallet"
+          },
+          "404": {
+            "description": "Not found"
           }
         }
       }
@@ -1785,14 +2028,55 @@
           {
             "name": "maturity_date",
             "in": "query",
+            "description": "Unix seconds as a decimal u64 (0..18446744073709551615). Values are carried exactly; out-of-range or non-integer values return 400.",
             "schema": {
-              "type": "integer"
+              "type": "string",
+              "pattern": "^[0-9]+$"
             }
           }
         ],
         "responses": {
           "200": {
-            "description": "Unsigned create_project XDR (never signed server-side)"
+            "description": "Unsigned create_project XDR and preparation contract (#1005)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "application_id": {
+                      "type": "string"
+                    },
+                    "project_id": {
+                      "type": "integer",
+                      "nullable": true
+                    },
+                    "metadata_hash": {
+                      "type": "string"
+                    },
+                    "metadata_uri": {
+                      "type": "string"
+                    },
+                    "maturity_date": {
+                      "type": "string",
+                      "pattern": "^[0-9]+$",
+                      "description": "Exact decimal u64 echo of the encoded maturity_date"
+                    },
+                    "unsigned_xdr": {
+                      "type": "string"
+                    },
+                    "signed": {
+                      "type": "boolean"
+                    },
+                    "prepared": {
+                      "type": "boolean"
+                    },
+                    "preparation": {
+                      "$ref": "#/components/schemas/OnboardingTxPreparation"
+                    }
+                  }
+                }
+              }
+            }
           },
           "403": {
             "description": "Application belongs to another wallet"
@@ -1892,6 +2176,11 @@
                   },
                   "whitelister_sequence": {
                     "type": "string"
+                  },
+                  "whitelist_valid_until": {
+                    "type": "string",
+                    "pattern": "^[0-9]+$",
+                    "description": "set_whitelist valid_until (unix seconds, u64). Omitted or 0 = permanent whitelist."
                   }
                 }
               }
@@ -1900,10 +2189,117 @@
         },
         "responses": {
           "200": {
-            "description": "Updated application; includes set_whitelist_tx on approval when a whitelister is supplied"
+            "description": "Updated application; includes set_whitelist_tx and set_whitelist_valid_until on approval when a whitelister is supplied"
           },
           "400": {
             "description": "Invalid transition or input"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Another review changed the application while this one was in progress; nothing was applied"
+          },
+          "503": {
+            "description": "Metadata pinning was unavailable or cancelled; the review can be retried"
+          },
+          "504": {
+            "description": "Metadata pinning timed out; the review can be retried"
+          }
+        }
+      }
+    },
+    "/admin/creators/applications/{id}/confirm-whitelist": {
+      "post": {
+        "summary": "Confirm on-chain whitelisting for an application (#1004)",
+        "tags": [
+          "Admin",
+          "Creators"
+        ],
+        "security": [
+          {
+            "UserId": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "tx_hash": {
+                    "type": "string"
+                  },
+                  "actor": {
+                    "type": "string"
+                  },
+                  "note": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Application with confirmed whitelist and updated registration readiness",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatorApplication"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/admin/creators/applications/{id}/reconcile-whitelist": {
+      "post": {
+        "summary": "Reconcile application whitelisting status against on-chain registry state (#1004)",
+        "tags": [
+          "Admin",
+          "Creators"
+        ],
+        "security": [
+          {
+            "UserId": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reconciled application",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatorApplication"
+                }
+              }
+            }
           },
           "404": {
             "description": "Not found"

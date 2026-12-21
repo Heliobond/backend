@@ -114,7 +114,7 @@ export async function runHourlyScoreUpdate(): Promise<void> {
 
     for (const projectId of projectIds) {
       await withProjectLock(projectId, async () => {
-        const { allowed, reason } = tryBeginUpdate(projectId);
+        const { allowed, key: lockToken, reason } = tryBeginUpdate(projectId);
         if (!allowed) {
           logger.info(`[cron] skipping project ${projectId}: ${reason}`);
           return;
@@ -125,7 +125,7 @@ export async function runHourlyScoreUpdate(): Promise<void> {
           if (scoreResult.status === "deferred") {
             logger.warn(`[cron] project ${projectId}: RPC degraded, score queued for later`);
             enqueue(projectId, scoreResult.creditQuality, scoreResult.greenImpact, "RPC degraded");
-            markCompleted(projectId);
+            markCompleted(projectId, lockToken);
             resetErrorRateLimit(`cron:project-${projectId}`);
             // Not a success: the update was queued, not submitted. Counting it
             // as one made a total RPC outage look like a fully successful run.
@@ -138,7 +138,7 @@ export async function runHourlyScoreUpdate(): Promise<void> {
               `[cron] project ${projectId}: skipped on-chain update (${scoreResult.reason})`,
             );
             cronProjectsSkipped.inc({ job: "score-update", reason: "unchanged" });
-            markCompleted(projectId);
+            markCompleted(projectId, lockToken);
             resetErrorRateLimit(`cron:project-${projectId}`);
             skippedCount++;
             return;
@@ -148,50 +148,58 @@ export async function runHourlyScoreUpdate(): Promise<void> {
             throw new Error(scoreResult.error);
           }
 
-          recordScoreHistory(projectId, scoreResult.creditQuality, scoreResult.greenImpact);
-          triggerWebhooks({
-            project_id: projectId,
-            credit_quality: scoreResult.creditQuality,
-            green_impact: scoreResult.greenImpact,
-            tx_hash: scoreResult.txHash,
-            timestamp: Date.now(),
-          });
-
-          // Email alert when this update moved scores significantly (#22).
-          const recent = getHistory(projectId).slice(-2);
-          if (recent.length === 2) {
-            const change = {
-              project_id: projectId,
-              credit_quality_delta: recent[1].credit_quality - recent[0].credit_quality,
-              green_impact_delta: recent[1].green_impact - recent[0].green_impact,
-            };
-            await sendAlertIfSignificant(change);
-            // Investor notifications (#661); never let a delivery failure fail the score update.
-            await notify({
-              type: "score_changed",
-              id: scoreResult.txHash,
-              project_id: projectId,
-              data: {
-                credit_quality_delta: change.credit_quality_delta,
-                green_impact_delta: change.green_impact_delta,
-              },
-            }).catch((err) =>
-              logger.error("[cron] investor notification failed", logger.formatError(err)),
-            );
-          }
-          const timestamp = Date.now();
-          broadcastScoreUpdate({
-            project_id: projectId,
-            credit_quality: scoreResult.creditQuality,
-            green_impact: scoreResult.greenImpact,
-            timestamp,
-          });
-          logger.info(
-            `[cron] project ${projectId}: cq=${scoreResult.creditQuality} gi=${scoreResult.greenImpact} tx=${scoreResult.txHash}`,
-          );
-          markCompleted(projectId);
+          markCompleted(projectId, lockToken);
           resetErrorRateLimit(`cron:project-${projectId}`);
           successCount++;
+          try {
+            recordScoreHistory(projectId, scoreResult.creditQuality, scoreResult.greenImpact);
+            triggerWebhooks({
+              project_id: projectId,
+              credit_quality: scoreResult.creditQuality,
+              green_impact: scoreResult.greenImpact,
+              tx_hash: scoreResult.txHash,
+              timestamp: Date.now(),
+            });
+
+            // Email alert when this update moved scores significantly (#22).
+            const recent = getHistory(projectId).slice(-2);
+            if (recent.length === 2) {
+              const change = {
+                project_id: projectId,
+                credit_quality_delta: recent[1].credit_quality - recent[0].credit_quality,
+                green_impact_delta: recent[1].green_impact - recent[0].green_impact,
+              };
+              try {
+                await sendAlertIfSignificant(change);
+              } catch (err) {
+                logger.error("[cron] score change alert failed", logger.formatError(err));
+              }
+              // Investor notifications (#661); never let a delivery failure fail the score update.
+              await notify({
+                type: "score_changed",
+                id: scoreResult.txHash,
+                project_id: projectId,
+                data: {
+                  credit_quality_delta: change.credit_quality_delta,
+                  green_impact_delta: change.green_impact_delta,
+                },
+              }).catch((err) =>
+                logger.error("[cron] investor notification failed", logger.formatError(err)),
+              );
+            }
+            const timestamp = Date.now();
+            broadcastScoreUpdate({
+              project_id: projectId,
+              credit_quality: scoreResult.creditQuality,
+              green_impact: scoreResult.greenImpact,
+              timestamp,
+            });
+            logger.info(
+              `[cron] project ${projectId}: cq=${scoreResult.creditQuality} gi=${scoreResult.greenImpact} tx=${scoreResult.txHash}`,
+            );
+          } catch (err) {
+            logger.error("[cron] post-confirmation side effect failed", logger.formatError(err));
+          }
         } catch (err) {
           // Archived / deleted / paused project errors are expected state
           // transitions, not oracle failures. Classify them as skips so
@@ -201,12 +209,12 @@ export async function runHourlyScoreUpdate(): Promise<void> {
           if (skipReason) {
             logger.info(`[cron] project ${projectId}: skipping (${skipReason})`);
             cronProjectsSkipped.inc({ job: "score-update", reason: skipReason });
-            markCompleted(projectId);
+            markCompleted(projectId, lockToken);
             resetErrorRateLimit(`cron:project-${projectId}`);
             skippedCount++;
             return;
           }
-          markFailed(projectId);
+          markFailed(projectId, lockToken);
           if (!isErrorRateLimited(`cron:project-${projectId}`)) {
             logger.error(`[cron] project ${projectId} failed`, logger.formatError(err));
           }

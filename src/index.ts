@@ -2,7 +2,7 @@ import express from "express";
 import cors from "cors";
 import cron, { ScheduledTask } from "node-cron";
 import * as grpc from "@grpc/grpc-js";
-import { config, initEnv } from "./config";
+import { config, initEnv, resolveMetadataPinnerConfig } from "./config";
 import { getTotalProjects } from "./lib/registry";
 import swaggerUi from "swagger-ui-express";
 import iotRouter from "./routes/iot";
@@ -86,7 +86,8 @@ import { initBenchmarkSamples } from "./lib/benchmarking";
 import { createBenchmarkSampleInitializer } from "./lib/benchmarkStartup";
 import { createCronRunTracker, createShutdownSteps, runShutdownSequence } from "./lib/shutdown";
 import { getImpactCertificatePublicKey } from "./lib/impactCertificate";
-import telemetryRouter from "./routes/telemetry";
+import telemetryRouter, { telemetryJsonParser } from "./routes/telemetry";
+import { TELEMETRY_PATHS } from "./lib/telemetry";
 
 // Startup side effects (env validation, process handlers, APM, cron jobs,
 // HTTP/gRPC binding) live in `bootstrap()` at the bottom of this file and run
@@ -156,7 +157,7 @@ app.use(prometheusMiddleware);
 app.use(tracingMiddleware);
 app.use(securityHeaders);
 app.use(permissionsHeaders);
-app.use(cors({ origin: corsOrigin }));
+app.use(cors({ origin: corsOrigin, exposedHeaders: ["Idempotent-Replayed"] }));
 app.use(
   compressionMiddleware({
     threshold: parseInt(process.env.COMPRESSION_THRESHOLD ?? "1024", 10),
@@ -166,6 +167,7 @@ app.use(
 app.use(createRequestTimeout(REQUEST_TIMEOUT_MS));
 app.use("/v1/admin", createRequestTimeout(ADMIN_REQUEST_TIMEOUT_MS));
 app.use("/api/admin", createRequestTimeout(ADMIN_REQUEST_TIMEOUT_MS));
+app.post(TELEMETRY_PATHS, telemetryJsonParser);
 app.use(express.json({ limit: config.BODY_SIZE_LIMIT }));
 app.use(sanitizeInputs);
 app.use(csrfProtection);
@@ -413,6 +415,20 @@ export { app };
  */
 function bootstrap(): void {
   initEnv();
+  getImpactCertificatePublicKey();
+  const pinnerConfig = resolveMetadataPinnerConfig(process.env);
+  if (pinnerConfig.mode === "http" && pinnerConfig.url) {
+    logger.info("[startup] creator metadata pinner configured", {
+      mode: pinnerConfig.mode,
+      timeoutMs: pinnerConfig.timeoutMs,
+    });
+  } else if (pinnerConfig.mode === "http") {
+    logger.warn(
+      "[startup] creator approvals are unavailable until METADATA_PINNER_URL is configured",
+    );
+  } else {
+    logger.info("[startup] creator metadata pinner running in local deterministic mode");
+  }
 
   // ── Process-level error handlers (#694) ──────────────────────────────────────
   // These handlers must be registered early (before any async work) to catch

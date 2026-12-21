@@ -5,51 +5,56 @@
  * Usage: bun run api-client:generate
  */
 
-import { mkdirSync, writeFileSync, existsSync, rmSync, readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  writeFileSync,
+  existsSync,
+  rmSync,
+  readFileSync,
+  mkdtempSync,
+  renameSync,
+} from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const projectRoot = resolve(__dirname, "..");
 const specPath = resolve(projectRoot, "openapi.json");
 const clientPackageRoot = resolve(projectRoot, "packages/api-client");
-const clientSrcDir = resolve(clientPackageRoot, "src");
-const clientTypesPath = resolve(clientSrcDir, "types.ts");
-const clientIndexPath = resolve(clientSrcDir, "index.ts");
-const clientPackageJsonPath = resolve(clientPackageRoot, "package.json");
-const clientTsconfigPath = resolve(clientPackageRoot, "tsconfig.json");
-
-function runCommand(cmd: string, cwd: string = projectRoot): void {
-  console.log(`🔧 Running: ${cmd}`);
-  try {
-    execSync(cmd, { cwd, stdio: "inherit" });
-  } catch (error) {
-    console.error(`❌ Command failed: ${cmd}`);
-    throw error;
-  }
+function runCommand(args: string[]): void {
+  execFileSync("bunx", ["--no-install", ...args], { cwd: projectRoot, stdio: "inherit" });
 }
 
 function main(): void {
+  mkdirSync(dirname(clientPackageRoot), { recursive: true });
+  const staging = mkdtempSync(resolve(dirname(clientPackageRoot), ".api-client-"));
+  const tmpRoot = resolve(staging, "next");
+  const backup = resolve(staging, "previous");
+  const tmpSrcDir = resolve(tmpRoot, "src");
+  const lock = resolve(dirname(clientPackageRoot), ".api-client-publish-lock");
+
   try {
     // Ensure the spec exists
     if (!existsSync(specPath)) {
       console.error("❌ openapi.json not found. Run 'npm run openapi:export' first.");
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
 
-    // Clean and create the client package directory
-    if (existsSync(clientPackageRoot)) {
-      rmSync(clientPackageRoot, { recursive: true, force: true });
-    }
-    mkdirSync(clientSrcDir, { recursive: true });
+    // Build the entire client package in a temporary directory.
+    mkdirSync(tmpSrcDir, { recursive: true });
+    const tmpTypesPath = resolve(tmpSrcDir, "types.ts");
+    const tmpIndexPath = resolve(tmpSrcDir, "index.ts");
+    const tmpPackageJsonPath = resolve(tmpRoot, "package.json");
+    const tmpTsconfigPath = resolve(tmpRoot, "tsconfig.json");
 
     console.log("📦 Generating API client package...");
 
     // Generate TypeScript types using openapi-typescript
     console.log("🔄 Generating TypeScript types...");
-    runCommand(`bunx openapi-typescript ${specPath} -o ${clientTypesPath}`, projectRoot);
+    runCommand(["openapi-typescript", specPath, "-o", tmpTypesPath]);
 
     // Create the main index.ts that exports the client
     const indexContent = `/**
@@ -71,6 +76,11 @@ export interface ApiClientConfig {
   middleware?: Middleware[];
   /** Default headers to include with every request */
   headers?: Record<string, string>;
+  /**
+   * Custom fetch implementation.
+   * Supply a mock or interceptor in tests; omit to use the platform default.
+   */
+  fetch?: NonNullable<Parameters<typeof createClient>[0]>["fetch"];
 }
 
 /**
@@ -82,6 +92,7 @@ export function createApiClient(config: ApiClientConfig): Client<paths> {
   const client = createClient<paths>({
     baseUrl: config.baseUrl,
     headers: config.headers,
+    fetch: config.fetch,
   });
 
   if (config.middleware) {
@@ -102,7 +113,7 @@ export default createApiClient;
 export type { paths } from "./types.js";
 `;
 
-    writeFileSync(clientIndexPath, indexContent, "utf-8");
+    writeFileSync(tmpIndexPath, indexContent, "utf-8");
 
     // Create package.json for the client package. The version follows the spec.
     const specVersion = JSON.parse(readFileSync(specPath, "utf-8")).info.version as string;
@@ -143,7 +154,7 @@ export type { paths } from "./types.js";
       },
     };
 
-    writeFileSync(clientPackageJsonPath, JSON.stringify(packageJson, null, 2), "utf-8");
+    writeFileSync(tmpPackageJsonPath, JSON.stringify(packageJson, null, 2), "utf-8");
 
     // Create tsconfig.json for the client package
     const tsconfig = {
@@ -168,7 +179,7 @@ export type { paths } from "./types.js";
       exclude: ["node_modules", "dist"],
     };
 
-    writeFileSync(clientTsconfigPath, JSON.stringify(tsconfig, null, 2), "utf-8");
+    writeFileSync(tmpTsconfigPath, JSON.stringify(tsconfig, null, 2), "utf-8");
 
     // Create README for the client package
     const readme = `# @heliobond/api-client
@@ -215,16 +226,34 @@ This package is auto-generated from the backend's OpenAPI spec. To regenerate:
 The client version follows the backend's OpenAPI spec version (info.version).
 `;
 
-    writeFileSync(resolve(clientPackageRoot, "README.md"), readme, "utf-8");
+    writeFileSync(resolve(tmpRoot, "README.md"), readme, "utf-8");
 
-    // Match the repo's formatting so regenerated files are byte-identical to committed ones.
-    runCommand(`bunx prettier --write "${clientSrcDir}/*.ts"`, projectRoot);
+    runCommand(["prettier", "--write", tmpTypesPath, tmpIndexPath]);
+
+    // Stage on the same filesystem and serialize publication. If the second
+    // rename fails, restore the previous package before releasing the lock.
+    mkdirSync(lock);
+    try {
+      if (existsSync(clientPackageRoot)) renameSync(clientPackageRoot, backup);
+      try {
+        renameSync(tmpRoot, clientPackageRoot);
+      } catch (error) {
+        if (existsSync(backup)) renameSync(backup, clientPackageRoot);
+        throw error;
+      }
+      rmSync(backup, { recursive: true, force: true });
+    } finally {
+      rmSync(lock, { recursive: true });
+    }
 
     console.log("✅ API client package generated at packages/api-client");
     console.log("📝 Next: bun run api-client:build");
   } catch (error) {
     console.error("❌ Failed to generate API client:", error);
-    process.exit(1);
+    process.exitCode = 1;
+  } finally {
+    if (!existsSync(backup)) rmSync(staging, { recursive: true, force: true });
+    else console.error(`Previous API client preserved at ${backup}`);
   }
 }
 

@@ -8,6 +8,14 @@ import {
 } from "../lib/analytics";
 import { recordScoreHistory } from "../lib/history";
 
+jest.mock("../config", () => {
+  const actual = jest.requireActual("../config");
+  return {
+    ...actual,
+    config: { ...actual.config, PROJECT_REGISTRY_CONTRACT_ID: "dummy-registry-id" },
+  };
+});
+
 const scores: ProjectScore[] = [
   { id: 1, credit_quality: 90, green_impact: 80, power_output_kw: 500 },
   { id: 2, credit_quality: 40, green_impact: 30, power_output_kw: 200 },
@@ -84,10 +92,11 @@ describe("dashboard analytics", () => {
   });
 
   it("projectTimeSeries returns recorded history oldest-first", () => {
-    recordScoreHistory(4242, 50, 60, 2000);
-    recordScoreHistory(4242, 55, 65, 1000);
+    const now = Date.now();
+    recordScoreHistory(4242, 50, 60, now - 1000);
+    recordScoreHistory(4242, 55, 65, now - 2000);
     const points = projectTimeSeries(4242);
-    expect(points.map((p) => p.timestamp)).toEqual([1000, 2000]);
+    expect(points.map((p) => p.timestamp)).toEqual([now - 2000, now - 1000]);
   });
 
   it("summaryToCsv produces a header and one row per project", () => {

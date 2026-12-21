@@ -4,6 +4,7 @@ import { recordScoreHistory } from "../lib/history";
 import { triggerWebhooks } from "../lib/webhooks";
 import { getSolarData, getSatelliteData } from "./iot";
 import { computeScores } from "../lib/scoring";
+import { getConfiguredSolarScoreInput } from "../lib/scoreService";
 import { updateImpactScore, getTotalProjects, RpcDegradedError } from "../lib/registry";
 import { withProjectLock } from "../lib/request-queue";
 import { tryBeginUpdate, markCompleted, markFailed } from "../lib/duplicate-detection";
@@ -60,12 +61,17 @@ router.post("/score-update", async (req: Request, res: Response) => {
   // Fire-and-forget — caller polls /status
   runJob(job, async (projectId) => {
     return withProjectLock(projectId, async () => {
-      const { allowed, reason } = tryBeginUpdate(projectId);
+      const { allowed, key: lockToken, reason } = tryBeginUpdate(projectId);
       if (!allowed) {
         return { project_id: projectId, skipped: true, skip_reason: reason };
       }
       try {
-        const solar = getSolarData(projectId);
+        const providerInput = await getConfiguredSolarScoreInput(projectId);
+        if (providerInput && "reason" in providerInput) {
+          markCompleted(projectId, lockToken);
+          return { project_id: projectId, skipped: true, skip_reason: providerInput.reason };
+        }
+        const solar = providerInput?.reading ?? getSolarData(projectId);
         const satellite = getSatelliteData(projectId);
         const scores = computeScores({ solar, satellite });
 
@@ -77,7 +83,7 @@ router.post("/score-update", async (req: Request, res: Response) => {
         const idempotencyKey = generateIdempotencyKey(projectId);
         const { isDuplicate, recordedAt } = checkIdempotency(idempotencyKey);
         if (isDuplicate) {
-          markCompleted(projectId);
+          markCompleted(projectId, lockToken);
           return {
             project_id: projectId,
             skipped: true,
@@ -102,17 +108,17 @@ router.post("/score-update", async (req: Request, res: Response) => {
             // silently lost (#833). Mirror the cron behavior: enqueue
             // only, no history, no webhooks until a real tx_hash exists.
             enqueue(projectId, scores.credit_quality, scores.green_impact, "RPC degraded");
-            markCompleted(projectId);
+            markCompleted(projectId, lockToken);
             return { project_id: projectId, tx_hash: "deferred", ...scores };
           }
           throw updateErr;
         }
         recordScoreHistory(projectId, scores.credit_quality, scores.green_impact);
         triggerWebhooks({ project_id: projectId, ...scores, tx_hash, timestamp: Date.now() });
-        markCompleted(projectId);
+        markCompleted(projectId, lockToken);
         return { project_id: projectId, tx_hash, ...scores };
       } catch (err) {
-        markFailed(projectId);
+        markFailed(projectId, lockToken);
         const decoded = parseContractError(err);
         return {
           project_id: projectId,

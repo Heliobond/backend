@@ -9,7 +9,7 @@ Heliobond is a comprehensive platform for green energy investment tracking and i
 - **Backend API (this repository)**: Node.js/TypeScript server that computes impact scores and interacts with the Stellar blockchain
 - **Frontend**: User interface for viewing projects and impact scores
 - **Blockchain Contracts**: Soroban smart contracts for project registry and investment tracking
-- **Data Processing**: Components for handling IoT data and financial calculations
+- **Data Processing**: Components for handling IoT data and financial calculations.
 
 ---
 
@@ -19,7 +19,7 @@ Heliobond is a comprehensive platform for green energy investment tracking and i
 flowchart TD
     subgraph Client
         A[Browser / External caller]
-    end
+    end.
 
     subgraph Express["Express (src/index.ts)"]
         H[GET /health]
@@ -196,7 +196,7 @@ Request body (one report per request):
 { "name": "LCP", "value": 2345, "rating": "good" }
 ```
 
-- `kind` and `contractErrorName` are bounded metric labels (`frontend_errors_total`).
+- `kind` and `contractErrorName` are bounded metric labels (`frontend_errors_total`). Unknown values are mapped to `"unknown"` to prevent unbounded Prometheus series cardinality.
 - `name` and `rating` label the `frontend_web_vital` histogram.
 - A second scrub pass strips anything resembling a Stellar address (`G...`),
   secret seed (`S...`), contract id (`C...`), XDR blob, or e-mail address before
@@ -298,6 +298,7 @@ Create a `.env` file (see `.env.example`):
 | `RPC_URL`                      | No       | `https://soroban-testnet.stellar.org` | Stellar RPC endpoint                                                  |
 | `PORT`                         | No       | `3001`                                | HTTP port the server listens on                                       |
 | `FRONTEND_URL`                 | No       | `http://localhost:3000`               | Origin allowed by CORS                                                |
+| `IMPACT_CERTIFICATE_PRIVATE_KEY` | Yes, except in development and test | — | Canonical base64-encoded 32-byte Ed25519 seed. Generate with `openssl rand -base64 32`. Development and test use an ephemeral key when unset. |
 | `ADMIN_API_KEY`                | No       | —                                     | Bearer token for `/v1/admin/*` and other admin-gated routes. If unset, the server starts but admin endpoints fail closed with `500 server_misconfigured` |
 | `RATE_LIMIT_WINDOW_MS`         | No       | `60000`                               | Public rate-limit window (ms)                                         |
 | `RATE_LIMIT_MAX`               | No       | `100`                                 | Public max requests per IP per window                                 |
@@ -328,8 +329,8 @@ bun install
 
 # 2. Configure environment
 cp .env.example .env
-# Edit .env — ADMIN_SECRET_KEY and PROJECT_REGISTRY_CONTRACT_ID are required to
-# start the server; the rest have sensible defaults.
+# Edit .env and set ADMIN_SECRET_KEY and PROJECT_REGISTRY_CONTRACT_ID.
+# Set NODE_ENV=development for local runs without an impact signing seed.
 
 # 3. Development (ts-node + hourly cron + 5-min indexer)
 bun run dev          # -> Heliobond backend listening on port 3001
@@ -339,7 +340,7 @@ bun run dev:no-watch # same, without file watching
 # Verify it's up
 curl http://localhost:3001/health
 
-# Production
+# Production (set NODE_ENV=production and IMPACT_CERTIFICATE_PRIVATE_KEY in .env)
 bun run build && bun start
 
 # Quality gate
@@ -349,15 +350,16 @@ bun run test         # jest suite
 
 ## Dependency Audit
 
-Dependency vulnerability checks run in the CI workflow for every pull request. The audit gate uses `npm audit --audit-level=high`, so CI fails when npm reports any high or critical dependency vulnerabilities. Moderate and low findings are still included in the workflow summary for visibility.
+Pull-request CI and the scheduled security audit both scan the Bun lockfile.
+Critical findings fail the job, high findings raise a warning, and lower
+severities appear in the summary. A scanner failure or an invalid report
+also fails the job.
 
-Run the same audit locally before opening a PR:
+Run the same gate locally:
 
 ```bash
-npm audit --audit-level=high
+node scripts/dependency-audit.mjs
 ```
-
-Use `npm audit --json` if you need machine-readable details while triaging a finding.
 
 ## Dependency Pinning
 

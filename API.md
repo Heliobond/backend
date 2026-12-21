@@ -108,6 +108,7 @@ Replace the `/api` prefix with `/v1` (e.g. `/api/projects` → `/v1/projects`). 
 | **Scoring Formulas**   | `/v1/scoring/formulas`                   | IP Whitelist                | Admin           | Custom impact scoring formulas, metric weighting, and A/B score preview                     |
 | **Oracle & Admin**     | `/v1/admin`                              | Bearer Token / IP Whitelist | Admin           | Soroban smart contract oracle score updates and immutable audit logging                     |
 | **Batch Operations**   | `/v1/admin/batch`                        | IP Whitelist                | Admin           | Asynchronous multi-project score update batch jobs with concurrency controls                |
+| **Creator Onboarding** | `/v1/creators`                           | Wallet Address / Bearer     | Public / Admin  | Creator applications, pinned metadata, and unsigned transaction builders                    |
 | **Consumer API Keys**  | `/v1/admin/api-keys`                     | Bearer Token / IP Whitelist | Admin           | Generation, usage monitoring, scheduled rotation, and revocation of client API keys         |
 | **RBAC Roles**         | `/v1/roles`                              | RBAC (`X-User-Id`)          | Admin           | User role assignment (`admin`, `operator`, `viewer`) and authorization policies             |
 | **System Operations**  | `/v1/admin/*`, `/v1/traces`              | IP Whitelist / Admin        | Admin           | DB migrations, secret rotation, dynamic log levels, compression stats, OpenTelemetry traces |
@@ -221,14 +222,21 @@ Body size is bounded by `TELEMETRY_BODY_SIZE_LIMIT` (default `64kb`) for
 
 | Field               | Type             | Required | Notes                                                        |
 | :------------------ | :--------------- | :------- | :----------------------------------------------------------- |
-| `kind`              | string           | Yes      | Metric label; `[A-Za-z0-9_.:-]{1,64}`                        |
+| `kind`              | string           | Yes      | Error type; `[A-Za-z0-9_.:-]{1,64}`; unknown values map to `"unknown"` for bounded metrics |
 | `message`           | string           | Yes      | 1–8192 chars; PII-scrubbed before use                        |
 | `stack`             | string           | No       | Up to 16384 chars                                            |
 | `url`               | string           | No       | Up to 2048 chars                                             |
 | `userAgent`         | string           | No       | Up to 1024 chars                                             |
 | `contractErrorCode` | number \| string | No       | Soroban error code (e.g. `22`)                               |
-| `contractErrorName` | string           | No       | Metric label; `[A-Za-z0-9_.:-]{1,64}`; defaults to `none`     |
+| `contractErrorName` | string           | No       | Contract error name; `[A-Za-z0-9_.:-]{1,64}`; unknown values map to `"unknown"` for bounded metrics; defaults to `"none"` |
 | `timestamp`         | number           | No       | Client epoch-ms                                              |
+
+**Known Error Kinds** (others map to `"unknown"`):
+- `runtime`, `unhandledrejection`, `promiserejection`, `contract`, `network`, `react`, `validation`
+
+**Known Contract Error Names** (others map to `"unknown"`):
+- Registry: `NotWhitelisted`, `UpdateTooFrequent`, `ProjectArchived`, `Paused`, `ProjectNotFound`, `ScoresOutOfRange`
+- Vault: `VaultPaused`, `Unauthorized`, `InsufficientBalance`
 
 **WebVitalReport**
 
@@ -239,8 +247,11 @@ Body size is bounded by `TELEMETRY_BODY_SIZE_LIMIT` (default `64kb`) for
 | `rating`         | string | Yes      | One of `good`, `needs-improvement`, `poor`                        |
 | `id`             | string | No       | Measurement id                                                    |
 | `delta`          | number | No       | Delta since previous report                                       |
-| `navigationType` | string | No       | Navigation type                                                   |
+| `navigationType` | string | No       | Navigation type; unknown values map to `"unknown"` for bounded OTLP spans |
 | `timestamp`      | number | No       | Client epoch-ms                                                   |
+
+**Known Navigation Types** (others map to `"unknown"` in OTLP spans):
+- `navigate`, `reload`, `back_forward`, `back-forward`, `prerender`, `restore`
 
 **Security / PII**
 
@@ -255,6 +266,20 @@ and returns `400`.
 - `frontend_errors_total{kind, contract_error_name}` — counter
 - `frontend_web_vital{name, rating}` — histogram (exposed as
   `frontend_web_vital_bucket`/`_sum`/`_count`)
+
+**OTLP Spans** (when `TELEMETRY_OTLP_ENABLED=true`)
+
+Error reports include attributes:
+- `telemetry.type="error"`
+- `telemetry.kind` (normalized to known kinds or `"unknown"`)
+- `telemetry.contract_error_name` (normalized to known names, `"none"`, or `"unknown"`)
+
+Web Vital reports include attributes:
+- `telemetry.type="web-vital"`
+- `telemetry.name` (metric name: `LCP`, `CLS`, etc.)
+- `telemetry.rating` (`good`, `needs-improvement`, `poor`)
+- `telemetry.value` (numeric measurement)
+- `telemetry.navigation_type` (normalized to known types or `"unknown"`)
 
 **Responses**
 
@@ -582,17 +607,45 @@ Retrieves project descriptive metadata (name, description, location, geographic 
 
 Creates, replaces, or updates project metadata.
 
+**PUT** replaces the entire metadata record. **PATCH** merges fields with existing data.
+
 **Request Body**
 
 ```json
 {
   "name": "Sahara Sol I",
   "description": "Expanded 1.2MW capacity solar array",
-  "location": "North Africa",
-  "coordinates": { "latitude": 27.12, "longitude": 13.18 },
-  "tags": ["solar", "expansion"]
+  "location": {
+    "label": "North Africa",
+    "latitude": 27.12,
+    "longitude": 13.18
+  },
+  "installation_date": "2025-03-01",
+  "custom": {
+    "warranty_years": 25,
+    "certified": true,
+    "inverter": "SMA"
+  }
 }
 ```
+
+**PATCH-only: Deleting Custom Fields**
+
+To remove specific custom field keys, include a `custom_delete` array in your PATCH request:
+
+```json
+{
+  "custom_delete": ["obsolete_field", "old_key"],
+  "custom": {
+    "new_field": "new_value"
+  }
+}
+```
+
+- Deletions are applied before additions/updates
+- Non-existent keys are silently ignored
+- Validation ensures the final result respects field count and size limits
+- Invalid requests (e.g., `custom_delete` not an array) fail atomically
 
 ### `GET /v1/panels` & `GET /v1/panels/:id`
 
@@ -791,6 +844,10 @@ Evaluates project performance trajectory relative to a benchmark over time.
 ---
 
 ## 9. Financial Analysis & Modeling
+
+Financial responses use `null` for an undefined internal rate of return
+(`irr`) or a benefit-cost ratio whose total cost is zero. A project whose
+incentives cover its initial cost reaches payback at year zero.
 
 ### `GET /v1/financial/cost-benefit/:id`
 
@@ -1233,6 +1290,11 @@ metadata address ranges (defense-in-depth SSRF check via
 `lib/ssrf.validatePublicUrl`). `contractAddress` must be a valid Stellar
 contract strkey. `enabled` must be a boolean. `name` must be a non-empty
 string of at most 200 characters.
+
+Only the fields present in the body are changed; omitted fields keep their
+current values, so `{ "name": "Stellar Testnet" }` leaves `enabled`, `rpcUrl`
+and `contractAddress` untouched. To clear a configured contract address, send
+`"contractAddress": null`.
 
 ### `POST /v1/chains/broadcast/:projectId`
 
@@ -1809,3 +1871,42 @@ message ProjectResponse {
   int64 timestamp = 6;
 }
 ```
+
+---
+
+## Creator Onboarding & Transaction Preparation (#1005)
+
+The onboarding API allows creators to submit project metadata and obtain unsigned Stellar/Soroban transactions for contract registration.
+
+### Endpoints
+
+- `POST /v1/creators/applications`: Submit project metadata for review. Authenticated via `x-wallet-address`.
+- `GET /v1/creators/applications/:id/create-project-tx`: Returns unsigned `create_project` XDR and explicit preparation contract requirements.
+- `PATCH /v1/admin/creators/applications/:id`: Admin review endpoint; returns unsigned `set_whitelist_tx` and preparation contract when a whitelister address is supplied.
+
+### Preparation Contract Requirements
+
+Transactions returned by the backend contain raw smart contract calls with `BASE_FEE` limits. Clients and wallets **must simulate and assemble** the transaction before signing:
+
+1. **Simulate**: Call `simulateTransaction` on Soroban RPC to determine storage footprint and resource costs.
+2. **Assemble**: Call `assembleTransaction` (or `prepareTransaction`) to inject resources and authorization entries.
+3. **Sign**: Sign with the source account private key.
+4. **Submit**: Send to the network via `sendTransaction`.
+
+For full client examples and documentation, see [`docs/CREATOR_ONBOARDING.md`](docs/CREATOR_ONBOARDING.md) and [`src/examples/creatorOnboardingClient.ts`](src/examples/creatorOnboardingClient.ts).
+
+
+
+### Indexed activity amounts
+
+In investor activity and pending withdrawals, `usdc` and `shares` are decimal strings. Clients upgrading from numeric responses should accept both representations during rollout and keep the strings exact for display and arithmetic.
+
+### Vault indexer source changes
+
+Persisted vault activity is scoped to the configured Stellar network and investment vault contract. Apply database migrations before deploying. Existing unscoped events and the old cursor are retained for recovery, but excluded from active results because their source cannot be verified. The indexer backfills each source from its configured start ledger using available RPC history. Clients should restart pagination after a source change or upgrade.
+
+Bidirectional gRPC score requests are processed one at a time per stream, with responses in request order. The server pauses intake while a lookup is running or the response stream is backpressured.
+
+Investor activity and pending-withdrawal responses include `indexed_through_ledger`, the durable watermark for the configured network and investment vault. It is `null` until that source has a checkpoint. An empty page alone does not imply the indexer has caught up. Compare the watermark with the network's latest ledger.
+
+The investor impact-certificate route requires either a signed wallet challenge for the requested address or the standard admin bearer token. This applies to both JSON and PDF.

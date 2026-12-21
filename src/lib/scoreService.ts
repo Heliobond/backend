@@ -1,4 +1,6 @@
 import { getSolarData } from "./iot";
+import { fetchSolarData, getProjectCredentials } from "../providers/registry";
+import type { SolarReading } from "../providers/types";
 import { fetchSatelliteWithFallback } from "./satellite-sources";
 import { computeScores } from "./scoring";
 import { detectAnomalies } from "./anomaly";
@@ -32,6 +34,80 @@ export function maxReadingAgeMs(): number {
 function readingAgeMs(timestamp: unknown): number | null {
   if (typeof timestamp !== "number" || !Number.isFinite(timestamp)) return null;
   return Date.now() - timestamp;
+}
+
+/** Configured projects require a current observation from a real solar provider. */
+export async function getConfiguredSolarScoreInput(
+  projectId: number,
+): Promise<{ reading: SolarReading } | { reason: string } | undefined> {
+  const credentials = getProjectCredentials(projectId);
+  if (!credentials) return undefined;
+
+  const reading = await fetchSolarData(projectId, credentials);
+  const { source, observed_at, fetched_at } = reading.provenance;
+  if (source === "simulator") return { reason: "configured solar provider is unavailable" };
+
+  const age = readingAgeMs(observed_at);
+  if (observed_at === undefined || age === null || observed_at > fetched_at) {
+    return { reason: "solar observation time is unavailable or invalid" };
+  }
+  if (age > maxReadingAgeMs()) return { reason: `stale solar reading (age ${age}ms)` };
+  return { reading };
+}
+
+/** Recompute scores only after checking provider freshness, fallback and anomalies. */
+export async function evaluateScoreInputs(
+  projectId: number,
+): Promise<{ scores: ReturnType<typeof computeScores> } | { reason: string }> {
+  const providerInput = await getConfiguredSolarScoreInput(projectId);
+  if (providerInput && "reason" in providerInput) {
+    return { reason: providerInput.reason };
+  }
+  const solar = providerInput?.reading ?? getSolarData(projectId);
+  const satellite = await fetchSatelliteWithFallback(projectId);
+
+  // ── Freshness gate: never push a score built on stale/degraded inputs ──
+  const maxAge = maxReadingAgeMs();
+  const solarAge = readingAgeMs((solar as { timestamp?: unknown }).timestamp);
+  const satAge = readingAgeMs((satellite as { timestamp?: unknown }).timestamp);
+  if (solarAge !== null && solarAge > maxAge) {
+    logger.warn(`[score] skipping project ${projectId}: stale solar reading`, { solarAge, maxAge });
+    return { reason: `stale solar reading (age ${solarAge}ms > max ${maxAge}ms)` };
+  }
+  if (satAge !== null && satAge > maxAge) {
+    logger.warn(`[score] skipping project ${projectId}: stale satellite reading`, { satAge, maxAge });
+    return { reason: `stale satellite reading (age ${satAge}ms > max ${maxAge}ms)` };
+  }
+  const dataSource = (satellite as { dataSource?: string }).dataSource;
+  if (dataSource === "conservative-fallback") {
+    logger.warn(`[score] skipping project ${projectId}: satellite sources down, only conservative fallback available`);
+    return { reason: "satellite sources unavailable (conservative fallback)" };
+  }
+  if (dataSource === "cache") {
+    logger.warn(`[score] skipping project ${projectId}: only cached satellite data available`);
+    return { reason: "stale satellite data (served from cache)" };
+  }
+
+  // ── Anomaly gate: a dead feed / bad reading must not reach the ledger ──
+  const anomalyResult = detectAnomalies(projectId, {
+    efficiency_pct: solar.efficiency_pct,
+    power_output_kw: solar.power_output_kw,
+    forest_density_pct: satellite.forest_density_pct,
+    ndvi_score: satellite.ndvi_score,
+  });
+  const blocking = anomalyResult.anomalies.filter((a) => a.severity === "high");
+  if (blocking.length > 0) {
+    const detail = blocking.map((a) => `${a.metric}:${a.type}`).join(", ");
+    logger.warn(`[score] skipping project ${projectId}: high-severity anomaly`, { detail });
+    return { reason: `anomalous reading detected (${detail})` };
+  }
+  for (const alert of anomalyResult.anomalies) {
+    logger.warn(`[score] project ${projectId}: non-blocking anomaly`, {
+      metric: alert.metric, type: alert.type, severity: alert.severity,
+    });
+  }
+
+  return { scores: computeScores({ solar, satellite }) };
 }
 
 export interface ScoreUpdateSuccess {
@@ -92,51 +168,12 @@ export async function updateScoreForProject(projectId: number): Promise<ScoreUpd
   }
 
   try {
-    const solar = getSolarData(projectId);
-    const satellite = await fetchSatelliteWithFallback(projectId);
-
-    // ── Freshness gate: never push a score built on stale/degraded inputs ──
-    const maxAge = maxReadingAgeMs();
-    const solarAge = readingAgeMs((solar as { timestamp?: unknown }).timestamp);
-    const satAge = readingAgeMs((satellite as { timestamp?: unknown }).timestamp);
-    if (solarAge !== null && solarAge > maxAge) {
-      logger.warn(`[score] skipping project ${projectId}: stale solar reading`, { solarAge, maxAge });
-      return { status: "skipped", projectId, reason: `stale solar reading (age ${solarAge}ms > max ${maxAge}ms)` };
+    const evaluation = await evaluateScoreInputs(projectId);
+    if ("reason" in evaluation) {
+      removeIdempotencyKey(idempotencyKey);
+      return { status: "skipped", projectId, reason: evaluation.reason };
     }
-    if (satAge !== null && satAge > maxAge) {
-      logger.warn(`[score] skipping project ${projectId}: stale satellite reading`, { satAge, maxAge });
-      return { status: "skipped", projectId, reason: `stale satellite reading (age ${satAge}ms > max ${maxAge}ms)` };
-    }
-    const dataSource = (satellite as { dataSource?: string }).dataSource;
-    if (dataSource === "conservative-fallback") {
-      logger.warn(`[score] skipping project ${projectId}: satellite sources down, only conservative fallback available`);
-      return { status: "skipped", projectId, reason: "satellite sources unavailable (conservative fallback)" };
-    }
-    if (dataSource === "cache") {
-      logger.warn(`[score] skipping project ${projectId}: only cached satellite data available`);
-      return { status: "skipped", projectId, reason: "stale satellite data (served from cache)" };
-    }
-
-    // ── Anomaly gate: a dead feed / bad reading must not reach the ledger ──
-    const anomalyResult = detectAnomalies(projectId, {
-      efficiency_pct: solar.efficiency_pct,
-      power_output_kw: solar.power_output_kw,
-      forest_density_pct: satellite.forest_density_pct,
-      ndvi_score: satellite.ndvi_score,
-    });
-    const blocking = anomalyResult.anomalies.filter((a) => a.severity === "high");
-    if (blocking.length > 0) {
-      const detail = blocking.map((a) => `${a.metric}:${a.type}`).join(", ");
-      logger.warn(`[score] skipping project ${projectId}: high-severity anomaly`, { detail });
-      return { status: "skipped", projectId, reason: `anomalous reading detected (${detail})` };
-    }
-    for (const alert of anomalyResult.anomalies) {
-      logger.warn(`[score] project ${projectId}: non-blocking anomaly`, {
-        metric: alert.metric, type: alert.type, severity: alert.severity,
-      });
-    }
-
-    const scores = computeScores({ solar, satellite });
+    const { scores } = evaluation;
 
     let txHash: string;
     try {

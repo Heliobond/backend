@@ -17,6 +17,11 @@ export interface ApiClientConfig {
   middleware?: Middleware[];
   /** Default headers to include with every request */
   headers?: Record<string, string>;
+  /**
+   * Custom fetch implementation.
+   * Supply a mock or interceptor in tests; omit to use the platform default.
+   */
+  fetch?: NonNullable<Parameters<typeof createClient>[0]>["fetch"];
 }
 
 /**
@@ -28,6 +33,7 @@ export function createApiClient(config: ApiClientConfig): Client<paths> {
   const client = createClient<paths>({
     baseUrl: config.baseUrl,
     headers: config.headers,
+    fetch: config.fetch,
   });
 
   if (config.middleware) {

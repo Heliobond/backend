@@ -111,28 +111,10 @@ jobs:
         run: bun run lint
 
       - name: Audit dependencies
-        run: |
-          bun audit --json > bun-audit-report.json || true
-          node -e '
-            const fs=require("fs");
-            if (!fs.existsSync("bun-audit-report.json")) process.exit(0);
-            const report=JSON.parse(fs.readFileSync("bun-audit-report.json","utf8"));
-            let critical=0, high=0;
-            if (report.metadata?.vulnerabilities) {
-              critical=report.metadata.vulnerabilities.critical||0;
-              high=report.metadata.vulnerabilities.high||0;
-            } else for (const advisories of Object.values(report)) if (Array.isArray(advisories)) for (const adv of advisories) {
-              const severity=(adv.severity||"").toLowerCase();
-              if (severity === "critical") critical++;
-              if (severity === "high") high++;
-            }
-            if (high) console.warn(`::warning::Found ${high} high vulnerabilities`);
-            if (critical) {
-              console.error(`Found ${critical} critical vulnerabilities`);
-              process.exit(1);
-            }
-            console.log("No critical vulnerabilities found; lower severities are warnings.");
-          '
+        run: node scripts/dependency-audit.mjs
+
+      - name: Check Jest suite discovery
+        run: node scripts/check-jest-discovery.cjs
 
       - name: Test
         run: bun run test
@@ -194,7 +176,7 @@ jobs:
           persist-credentials: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@4bfa242aa49c5f7c6770b98670d354a7dfac05f8 # v3.39.1
+        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
         with:
           languages: javascript
           queries: security-extended
@@ -216,9 +198,27 @@ jobs:
           persist-credentials: false
 
       - name: Run actionlint
-        uses: reviewdog/action-actionlint@cfa6a621f27735ccc88d35af9d0608692fd9b9f7 # v1.80.8
+        uses: reviewdog/action-actionlint@ae857e78c1b42b3d0a49637181b09d3d56d402b4 # v1.84.1
         with:
           actionlint_flags: "-color"
+
+  release-dry-run:
+    needs: security-gates
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - run: bash scripts/release-dry-run.sh
 
   release:
     needs: test
