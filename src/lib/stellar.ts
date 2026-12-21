@@ -84,13 +84,18 @@ export function withRpcConnection<T>(fn: (client: rpc.Server) => Promise<T>): Pr
  * Execute an RPC operation with exponential backoff and jitter for transient errors (#541).
  * Configured via RPC_MAX_RETRIES (default 3) and RPC_RETRY_BASE_MS (default 1000).
  */
-export async function withRpcRetry<T>(fn: () => Promise<T>, label = "stellar:rpc"): Promise<T> {
+export async function withRpcRetry<T>(
+  fn: () => Promise<T>,
+  label = "stellar:rpc",
+  signal?: AbortSignal,
+): Promise<T> {
   return withRetry(fn, {
     maxAttempts: config.RPC_MAX_RETRIES,
     baseDelayMs: config.RPC_RETRY_BASE_MS,
     maxDelayMs: config.TX_RETRY_MAX_DELAY_MS,
     jitter: 0.3,
     label,
+    signal,
   });
 }
 

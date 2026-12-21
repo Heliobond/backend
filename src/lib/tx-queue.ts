@@ -64,6 +64,10 @@ export function getQueueSize(): number {
   return queue.size;
 }
 
+export function isCurrentQueueItem(item: QueueItem): boolean {
+  return queue.get(item.projectId) === item;
+}
+
 export function getQueueSnapshot(): QueueItem[] {
   return Array.from(queue.values());
 }

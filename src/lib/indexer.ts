@@ -1,4 +1,4 @@
-import { rpc, StrKey } from "@stellar/stellar-sdk";
+import { Contract, rpc, StrKey } from "@stellar/stellar-sdk";
 import { withRpcConnection } from "./stellar";
 import { logger } from "./logger";
 import { pool } from "./db";
@@ -394,34 +394,34 @@ export interface PendingWithdrawalPage {
   next_cursor: string | null;
 }
 
-const CURSOR_ID = "vault";
-
 function decodeCursor(
   cursor: string | null,
+  sourceKey: string,
 ): { ts: number; txHash: string; eventIndex: number } | null {
   if (!cursor) return null;
   try {
     const decoded = Buffer.from(cursor, "base64").toString("utf-8");
     const parsed = JSON.parse(decoded);
+    if (typeof parsed?.source === "string" && parsed.source !== sourceKey) {
+      throw badRequest("Vault event cursor belongs to a different source");
+    }
     if (
+      parsed?.source === sourceKey &&
       typeof parsed.ts === "number" &&
       typeof parsed.txHash === "string" &&
       typeof parsed.eventIndex === "number"
     ) {
       return { ts: parsed.ts, txHash: parsed.txHash, eventIndex: parsed.eventIndex };
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
     return null;
   }
   return null;
 }
 
-function encodeCursor(event: PersistedVaultEvent): string {
-  return encodeCursorPosition(event.ts, event.tx_hash, event.event_index);
-}
-
-function encodeCursorPosition(ts: number, txHash: string, eventIndex: number): string {
-  return Buffer.from(JSON.stringify({ ts, txHash, eventIndex })).toString("base64");
+function encodeCursorPosition(source: string, ts: number, txHash: string, eventIndex: number): string {
+  return Buffer.from(JSON.stringify({ source, ts, txHash, eventIndex })).toString("base64");
 }
 
 export class EventIndexer {
@@ -432,6 +432,14 @@ export class EventIndexer {
   };
 
   private isIndexing = false;
+
+  private get sourceKey(): string {
+    const contract = config.INVESTMENT_VAULT_CONTRACT_ID;
+    if (!contract) {
+      throw new ApiError(503, "indexer_source_unconfigured", "Configure the investment vault for persisted indexing");
+    }
+    return `vault:${config.STELLAR_NETWORK}:${contract}`;
+  }
 
   /** Persistence needs a configured database, so it is opt-in. */
   private get persistenceEnabled(): boolean {
@@ -472,10 +480,16 @@ export class EventIndexer {
   /** Read the last processed ledger from the DB. */
   private async loadCursor(): Promise<number> {
     const res = await pool.query("SELECT last_ledger FROM indexer_cursor WHERE name = $1", [
-      CURSOR_ID,
+      this.sourceKey,
     ]);
     if (res.rows.length === 0) return 0;
     return Number(res.rows[0].last_ledger);
+  }
+
+  /** Read the durable progress for the same source used by investor queries. */
+  async getIndexedThroughLedger(): Promise<number | null> {
+    this.requirePersistence();
+    return (await this.loadCursor()) || null;
   }
 
   /** Persist the last processed ledger. */
@@ -483,16 +497,16 @@ export class EventIndexer {
     await pool.query(
       `INSERT INTO indexer_cursor (name, last_ledger) VALUES ($1, $2)
        ON CONFLICT (name) DO UPDATE SET last_ledger = EXCLUDED.last_ledger, updated_at = now()`,
-      [CURSOR_ID, ledger],
+      [this.sourceKey, ledger],
     );
   }
 
   /** Idempotent upsert of a single indexed event. */
   private async upsertEvent(event: PersistedVaultEvent): Promise<void> {
     await pool.query(
-      `INSERT INTO vault_events (ledger, tx_hash, event_index, type, address, usdc, shares, ts)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       ON CONFLICT (tx_hash, event_index) DO NOTHING`,
+      `INSERT INTO vault_events (ledger, tx_hash, event_index, type, address, usdc, shares, ts, source_key)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       ON CONFLICT (source_key, tx_hash, event_index) DO NOTHING`,
       [
         event.ledger,
         event.tx_hash,
@@ -502,6 +516,7 @@ export class EventIndexer {
         event.usdc,
         event.shares,
         event.ts,
+        this.sourceKey,
       ],
     );
   }
@@ -530,55 +545,57 @@ export class EventIndexer {
         // ledger sequence number (e.g. "12345678") is not a valid hash and will
         // never match a real transaction, so the old loop silently discovered
         // nothing. getEvents() is the correct RPC surface for this use-case.
-        interface GetEventsResponse {
-          events?: unknown[];
-        }
-        const eventsResponse = (await (
-          client as unknown as {
-            getEvents: (params: {
-              startLedger: number;
-              filters: Array<{ type: string }>;
-            }) => Promise<GetEventsResponse>;
+        const vaultContract = config.INVESTMENT_VAULT_CONTRACT_ID;
+        const registryContract = config.PROJECT_REGISTRY_CONTRACT_ID;
+        const contractIds = [vaultContract, registryContract].filter(Boolean);
+        const filters: rpc.Api.EventFilter[] = [{ type: "contract", ...(contractIds.length ? { contractIds } : {}) }];
+        const limit = 200;
+        let cursor: string | undefined;
+        while (true) {
+          const page: rpc.Api.GetEventsResponse = await client.getEvents(
+            cursor ? { cursor, filters, limit } : { startLedger, filters, limit },
+          );
+          const rawEvents: unknown[] = Array.isArray(page?.events) ? page.events : [];
+
+          // Collect unique (txHash, ledger) pairs so we call processTransaction
+          // once per transaction, not once per event inside that transaction.
+          const seen = new Map<string, { ledger: number; fromVault: boolean }>();
+          for (const event of rawEvents) {
+            const e = event as Record<string, unknown>;
+            const txHash =
+              typeof e.txHash === "string" && e.txHash.trim()
+                ? e.txHash.trim()
+                : typeof e.transactionHash === "string" && e.transactionHash.trim()
+                  ? e.transactionHash.trim()
+                  : null;
+            const eventLedger =
+              typeof e.ledger === "number"
+                ? e.ledger
+                : typeof e.ledgerSequence === "number"
+                  ? e.ledgerSequence
+                  : null;
+
+            if (txHash && eventLedger !== null && eventLedger <= endLedger) {
+              const contract = e.contractId instanceof Contract ? e.contractId.contractId() : e.contractId;
+              const fromVault = !vaultContract || contract === vaultContract;
+              const previous = seen.get(txHash);
+              seen.set(txHash, { ledger: eventLedger, fromVault: fromVault || previous?.fromVault === true });
+            }
           }
-        ).getEvents({
-          startLedger,
-          filters: [{ type: "contract" }],
-        })) as GetEventsResponse;
 
-        const rawEvents: unknown[] = Array.isArray(eventsResponse?.events)
-          ? eventsResponse.events
-          : [];
-
-        // Collect unique (txHash, ledger) pairs so we call processTransaction
-        // once per transaction, not once per event inside that transaction.
-        const seen = new Map<string, number>();
-        for (const event of rawEvents) {
-          const e = event as Record<string, unknown>;
-          const txHash =
-            typeof e.txHash === "string" && e.txHash.trim()
-              ? e.txHash.trim()
-              : typeof e.transactionHash === "string" && e.transactionHash.trim()
-                ? e.transactionHash.trim()
-                : null;
-          const eventLedger =
-            typeof e.ledger === "number"
-              ? e.ledger
-              : typeof e.ledgerSequence === "number"
-                ? e.ledgerSequence
-                : null;
-
-          if (txHash && eventLedger !== null && !seen.has(txHash)) {
-            seen.set(txHash, eventLedger);
+          for (const [txHash, event] of seen) {
+            await this.processTransaction(client, txHash, event.ledger, event.fromVault);
           }
+
+          const lastLedger = page?.events?.at(-1)?.ledger;
+          if (rawEvents.length < limit || (lastLedger !== undefined && lastLedger > endLedger)) break;
+          if (!page.cursor || cursor === page.cursor) throw new Error("Vault event pagination did not advance");
+          cursor = page.cursor;
         }
 
-        for (const [txHash, txLedger] of seen) {
-          await this.processTransaction(client, txHash, txLedger);
-        }
-
+        if (this.persistenceEnabled) await this.saveCursor(endLedger);
         this.store.cursor = endLedger;
         this.store.lastUpdated = Date.now();
-        if (this.persistenceEnabled) await this.saveCursor(endLedger);
       });
     } catch (err) {
       logger.error("[indexer] poll failed", logger.formatError(err));
@@ -591,10 +608,14 @@ export class EventIndexer {
     client: rpc.Server,
     txHash: string,
     ledger: number,
+    fromVault = true,
   ): Promise<void> {
     try {
       const tx = await client.getTransaction(txHash);
-      if (!tx) return;
+      if (!tx || tx.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
+        if (this.persistenceEnabled) throw new Error("Indexed transaction is unavailable");
+        return;
+      }
 
       // Creator-onboarding: a confirmed create_project links the on-chain
       // project id back to the approved application (#771).
@@ -637,6 +658,7 @@ export class EventIndexer {
         }
       }
 
+      if (!fromVault) return;
       const parsed = extractVaultEvent(tx);
       if (!parsed) return;
 
@@ -674,6 +696,7 @@ export class EventIndexer {
         this.evictIfNeeded();
       }
     } catch (err) {
+      if (this.persistenceEnabled) throw err;
       logger.debug(`[indexer] could not process tx ${txHash}`, logger.formatError(err));
     }
   }
@@ -682,12 +705,13 @@ export class EventIndexer {
   async getActivity(address: string, cursor: string | null, limit: number): Promise<ActivityPage> {
     this.requirePersistence();
     const normalized = address.trim();
-    const decoded = decodeCursor(cursor);
-    const params: unknown[] = [normalized];
-    let where = "address = $1";
+    const source = this.sourceKey;
+    const decoded = decodeCursor(cursor, source);
+    const params: unknown[] = [normalized, source];
+    let where = "address = $1 AND source_key = $2";
     if (decoded) {
       params.push(decoded.ts, decoded.txHash, decoded.eventIndex);
-      where += ` AND (ts, tx_hash, event_index) < ($2, $3, $4)`;
+      where += ` AND (ts, tx_hash, event_index) < ($3, $4, $5)`;
     }
     params.push(limit + 1);
     const res = await pool.query(
@@ -709,7 +733,10 @@ export class EventIndexer {
     }));
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
-    const nextCursor = hasMore && page.length > 0 ? encodeCursor(page[page.length - 1]) : null;
+    const last = page[page.length - 1];
+    const nextCursor = hasMore && last
+      ? encodeCursorPosition(source, last.ts, last.tx_hash, last.event_index)
+      : null;
     return { events: page, next_cursor: nextCursor };
   }
 
@@ -724,7 +751,8 @@ export class EventIndexer {
     limit = 50,
   ): Promise<PendingWithdrawalPage> {
     this.requirePersistence();
-    const decoded = decodeCursor(cursor);
+    const source = this.sourceKey;
+    const decoded = decodeCursor(cursor, source);
     if (
       cursor !== null &&
       (!decoded ||
@@ -738,21 +766,21 @@ export class EventIndexer {
     ) {
       throw badRequest("Invalid pending withdrawal cursor");
     }
-    const params: unknown[] = [address.trim()];
+    const params: unknown[] = [address.trim(), source];
     let cursorFilter = "";
     if (decoded) {
       params.push(decoded.ts, decoded.txHash, decoded.eventIndex);
-      cursorFilter = `AND (pending.ts, pending.tx_hash, pending.event_index) < ($2, $3, $4)`;
+      cursorFilter = `AND (pending.ts, pending.tx_hash, pending.event_index) < ($3, $4, $5)`;
     }
     params.push(limit + 1);
     const res = await pool.query(
       `WITH queued AS (
          SELECT ledger, tx_hash, event_index, address, usdc, shares, ts,
                 ROW_NUMBER() OVER (PARTITION BY shares ORDER BY ledger, ts, tx_hash, event_index) AS rn
-         FROM vault_events WHERE address = $1 AND type = 'WithdrawQueued'
+         FROM vault_events WHERE address = $1 AND source_key = $2 AND type = 'WithdrawQueued'
        ), claimed AS (
          SELECT shares, COUNT(*) AS n
-         FROM vault_events WHERE address = $1 AND type = 'WithdrawClaimed'
+         FROM vault_events WHERE address = $1 AND source_key = $2 AND type = 'WithdrawClaimed'
          GROUP BY shares
        ), pending AS (
          SELECT q.ledger, q.tx_hash, q.address, q.usdc, q.shares, q.ts,
@@ -790,7 +818,7 @@ export class EventIndexer {
         ts: row.ts,
       })),
       next_cursor:
-        hasMore && last ? encodeCursorPosition(last.ts, last.tx_hash, last.event_index) : null,
+        hasMore && last ? encodeCursorPosition(source, last.ts, last.tx_hash, last.event_index) : null,
     };
   }
 

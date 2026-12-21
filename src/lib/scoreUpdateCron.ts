@@ -148,50 +148,58 @@ export async function runHourlyScoreUpdate(): Promise<void> {
             throw new Error(scoreResult.error);
           }
 
-          recordScoreHistory(projectId, scoreResult.creditQuality, scoreResult.greenImpact);
-          triggerWebhooks({
-            project_id: projectId,
-            credit_quality: scoreResult.creditQuality,
-            green_impact: scoreResult.greenImpact,
-            tx_hash: scoreResult.txHash,
-            timestamp: Date.now(),
-          });
-
-          // Email alert when this update moved scores significantly (#22).
-          const recent = getHistory(projectId).slice(-2);
-          if (recent.length === 2) {
-            const change = {
-              project_id: projectId,
-              credit_quality_delta: recent[1].credit_quality - recent[0].credit_quality,
-              green_impact_delta: recent[1].green_impact - recent[0].green_impact,
-            };
-            await sendAlertIfSignificant(change);
-            // Investor notifications (#661); never let a delivery failure fail the score update.
-            await notify({
-              type: "score_changed",
-              id: scoreResult.txHash,
-              project_id: projectId,
-              data: {
-                credit_quality_delta: change.credit_quality_delta,
-                green_impact_delta: change.green_impact_delta,
-              },
-            }).catch((err) =>
-              logger.error("[cron] investor notification failed", logger.formatError(err)),
-            );
-          }
-          const timestamp = Date.now();
-          broadcastScoreUpdate({
-            project_id: projectId,
-            credit_quality: scoreResult.creditQuality,
-            green_impact: scoreResult.greenImpact,
-            timestamp,
-          });
-          logger.info(
-            `[cron] project ${projectId}: cq=${scoreResult.creditQuality} gi=${scoreResult.greenImpact} tx=${scoreResult.txHash}`,
-          );
           markCompleted(projectId, lockToken);
           resetErrorRateLimit(`cron:project-${projectId}`);
           successCount++;
+          try {
+            recordScoreHistory(projectId, scoreResult.creditQuality, scoreResult.greenImpact);
+            triggerWebhooks({
+              project_id: projectId,
+              credit_quality: scoreResult.creditQuality,
+              green_impact: scoreResult.greenImpact,
+              tx_hash: scoreResult.txHash,
+              timestamp: Date.now(),
+            });
+
+            // Email alert when this update moved scores significantly (#22).
+            const recent = getHistory(projectId).slice(-2);
+            if (recent.length === 2) {
+              const change = {
+                project_id: projectId,
+                credit_quality_delta: recent[1].credit_quality - recent[0].credit_quality,
+                green_impact_delta: recent[1].green_impact - recent[0].green_impact,
+              };
+              try {
+                await sendAlertIfSignificant(change);
+              } catch (err) {
+                logger.error("[cron] score change alert failed", logger.formatError(err));
+              }
+              // Investor notifications (#661); never let a delivery failure fail the score update.
+              await notify({
+                type: "score_changed",
+                id: scoreResult.txHash,
+                project_id: projectId,
+                data: {
+                  credit_quality_delta: change.credit_quality_delta,
+                  green_impact_delta: change.green_impact_delta,
+                },
+              }).catch((err) =>
+                logger.error("[cron] investor notification failed", logger.formatError(err)),
+              );
+            }
+            const timestamp = Date.now();
+            broadcastScoreUpdate({
+              project_id: projectId,
+              credit_quality: scoreResult.creditQuality,
+              green_impact: scoreResult.greenImpact,
+              timestamp,
+            });
+            logger.info(
+              `[cron] project ${projectId}: cq=${scoreResult.creditQuality} gi=${scoreResult.greenImpact} tx=${scoreResult.txHash}`,
+            );
+          } catch (err) {
+            logger.error("[cron] post-confirmation side effect failed", logger.formatError(err));
+          }
         } catch (err) {
           // Archived / deleted / paused project errors are expected state
           // transitions, not oracle failures. Classify them as skips so

@@ -134,6 +134,17 @@ function verifySignature(
   }
 }
 
+/** Verify ownership of the expected wallet even when development auth is relaxed. */
+export function hasSignedWalletProof(req: Request, expectedAddress: string): boolean {
+  const address = req.header(ADDRESS_HEADER)?.trim();
+  const signature = req.header(SIGNATURE_HEADER);
+  const timestamp = req.header(TIMESTAMP_HEADER);
+  return (
+    address === expectedAddress &&
+    Boolean(signature && timestamp && verifySignature(req, expectedAddress, signature, timestamp))
+  );
+}
+
 export function walletAuth(req: Request, res: Response, next: NextFunction): void {
   const address = String(req.header(ADDRESS_HEADER) ?? "").trim();
   if (!address || !StrKey.isValidEd25519PublicKey(address)) {
