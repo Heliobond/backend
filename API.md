@@ -545,11 +545,10 @@ Portfolio-level aggregated impact and credit quality metrics across projects.
 
 ### `GET /v1/portfolio/:address`
 
-Indexed deposit/withdrawal transaction history, share count, and position value for a Stellar account address. The
-simulated share price is seeded from the address, so `current_value` is
-deterministic per `(address, clock hour)` — the same address returns the same
-value within a clock hour, and `current_value` stays between `1.5x` and `2.0x`
-of `current_shares`.
+Vault position and indexed deposit and withdrawal history for a Stellar address.
+Event `amount` and `shares` are emitted as JSON numbers when they round-trip
+within JavaScript’s safe numeric range. Larger or otherwise non-round-trippable
+values are returned as exact decimal strings.
 
 **Auth:** An API key is required on both the `/v1` and legacy `/api` mounts
 (`401 unauthorized` without one).
@@ -559,8 +558,15 @@ of `current_shares`.
 ```json
 {
   "address": "GBBD...24KL",
-  "current_shares": 42,
-  "current_value": 71.25,
+  "shares": "420000000",
+  "shares_display": "42",
+  "usdc_value": "712500000",
+  "usdc_value_display": "71.25",
+  "claimable_yield": "0",
+  "claimable_yield_display": "0",
+  "share_of_pool_bps": 250,
+  "total_deposited": "500000000",
+  "total_deposited_display": "50",
   "events": [
     {
       "id": "1234-abcdef",

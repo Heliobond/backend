@@ -52,6 +52,30 @@ describe("GET /api/portfolio/:address", () => {
     expect(res.body.events[0].id).toBe("portfolio-test-deposit-1");
   });
 
+  it("serializes large event quantities as exact decimal strings", async () => {
+    const spy = jest.spyOn(indexer, "getEventsByAddress").mockReturnValueOnce([
+      {
+        id: "large-deposit",
+        type: "deposit",
+        address: ADDRESS,
+        timestamp: 0,
+        ledger: 1,
+        txHash: "large-tx",
+        amount: "9007199254740993",
+        shares: "9007199254740995",
+      },
+    ]);
+    try {
+      const res = await request(app).get(`/api/portfolio/${ADDRESS}`).expect(200);
+      expect(res.body.events[0]).toMatchObject({
+        amount: "9007199254740993",
+        shares: "9007199254740995",
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("returns 400 for a malformed address", async () => {
     await request(app).get("/api/portfolio/not-an-address").expect(400);
   });

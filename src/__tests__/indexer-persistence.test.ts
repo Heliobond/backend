@@ -161,6 +161,16 @@ it("persists each vault XDR event with its position, owner and exact amounts", a
   ]);
 });
 
+it("retains exact large vault amounts in the portfolio event cache", async () => {
+  const amount = 9007199254740993n;
+  const client = txWith("deposit", { amount, shares: amount + 2n });
+
+  await (indexer as any).processTransaction(client, "large-deposit", 9);
+  expect(indexer.getEventsByAddress(ADDRESS)).toEqual([
+    expect.objectContaining({ amount: "9007199254740993", shares: "9007199254740995" }),
+  ]);
+});
+
 describe("poll() cursor", () => {
   beforeEach(() => {
     mockClient.getLatestLedger.mockResolvedValue({ sequence: 500 });

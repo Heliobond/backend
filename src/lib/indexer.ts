@@ -13,8 +13,8 @@ export interface VaultEvent {
   id: string;
   type: VaultEventType;
   address: string;
-  amount: number;
-  shares: number;
+  amount: number | string;
+  shares: number | string;
   timestamp: number;
   ledger: number;
   txHash: string;
@@ -188,6 +188,13 @@ function parseVaultEvent(rawEvent: unknown, sourceAccount: string | null): Exact
     amount,
     shares,
   };
+}
+
+function toPortfolioAmount(value: string): number | string {
+  const numeric = Number(value);
+  return Math.abs(numeric) <= Number.MAX_SAFE_INTEGER && String(numeric) === value
+    ? numeric
+    : value;
 }
 
 function decodeVaultContractEvent(event: xdr.ContractEvent): ExactVaultEvent | null {
@@ -705,8 +712,8 @@ export class EventIndexer {
             id: eventId,
             type: parsed.type,
             address: parsed.address,
-            amount: Number(parsed.amount),
-            shares: Number(parsed.shares),
+            amount: toPortfolioAmount(parsed.amount),
+            shares: toPortfolioAmount(parsed.shares),
             timestamp,
             ledger,
             txHash,
