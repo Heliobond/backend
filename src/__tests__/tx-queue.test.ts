@@ -10,108 +10,108 @@ import {
 
 // tx-queue holds module-level singleton state (a `Map`), so drain it before
 // every test to keep tests independent of run order and of each other.
-function drainQueue(): void {
-  while (getQueueSize() > 0) {
-    dequeue();
+async function drainQueue(): Promise<void> {
+  while ((await getQueueSize()) > 0) {
+    await dequeue();
   }
 }
 
 describe("tx-queue", () => {
-  beforeEach(() => {
-    drainQueue();
+  beforeEach(async () => {
+    await drainQueue();
   });
 
   describe("enqueue / dequeue / remove", () => {
-    it("dequeues items in FIFO order and removes them from the queue", () => {
-      enqueue(1, 10, 20, "low satellite confidence");
-      enqueue(2, 30, 40, "RPC unavailable");
+    it("dequeues items in FIFO order and removes them from the queue", async () => {
+      await enqueue(1, 10, 20, "low satellite confidence");
+      await enqueue(2, 30, 40, "RPC unavailable");
 
-      expect(getQueueSize()).toBe(2);
+      expect(await getQueueSize()).toBe(2);
 
-      const first = dequeue();
+      const first = await dequeue();
       expect(first?.projectId).toBe(1);
-      expect(getQueueSize()).toBe(1);
+      expect(await getQueueSize()).toBe(1);
 
-      const second = dequeue();
+      const second = await dequeue();
       expect(second?.projectId).toBe(2);
-      expect(getQueueSize()).toBe(0);
+      expect(await getQueueSize()).toBe(0);
     });
 
-    it("returns undefined when dequeuing an empty queue", () => {
-      expect(dequeue()).toBeUndefined();
+    it("returns undefined when dequeuing an empty queue", async () => {
+      expect(await dequeue()).toBeUndefined();
     });
 
-    it("upserts on re-enqueue: refreshes scores/reason but preserves retryCount", () => {
-      enqueue(1, 10, 20, "RPC unavailable");
-      incrementRetry(1, "timeout");
-      incrementRetry(1, "timeout");
+    it("upserts on re-enqueue: refreshes scores/reason but preserves retryCount", async () => {
+      await enqueue(1, 10, 20, "RPC unavailable");
+      await incrementRetry(1, "timeout");
+      await incrementRetry(1, "timeout");
 
-      enqueue(1, 99, 88, "RPC unavailable again");
+      await enqueue(1, 99, 88, "RPC unavailable again");
 
-      const [item] = getQueueSnapshot();
+      const [item] = await getQueueSnapshot();
       expect(item.creditQuality).toBe(99);
       expect(item.greenImpact).toBe(88);
       expect(item.reason).toBe("RPC unavailable again");
       expect(item.retryCount).toBe(2);
     });
 
-    it("remove() deletes only the targeted item", () => {
-      enqueue(1, 10, 20, "reason");
-      enqueue(2, 10, 20, "reason");
+    it("await remove() deletes only the targeted item", async () => {
+      await enqueue(1, 10, 20, "reason");
+      await enqueue(2, 10, 20, "reason");
 
-      remove(1);
+      await remove(1);
 
-      expect(getQueueSize()).toBe(1);
-      expect(getQueueSnapshot()[0].projectId).toBe(2);
+      expect(await getQueueSize()).toBe(1);
+      expect((await getQueueSnapshot())[0].projectId).toBe(2);
     });
   });
 
   describe("incrementRetry / hasExceededMaxRetries", () => {
-    it("is a no-op for a projectId that isn't queued", () => {
-      enqueue(1, 10, 20, "reason");
-      incrementRetry(999, "not queued");
+    it("is a no-op for a projectId that isn't queued", async () => {
+      await enqueue(1, 10, 20, "reason");
+      await incrementRetry(999, "not queued");
 
-      expect(getQueueSnapshot()[0].retryCount).toBe(0);
+      expect((await getQueueSnapshot())[0].retryCount).toBe(0);
     });
 
-    it("returns false for a projectId that isn't queued", () => {
-      expect(hasExceededMaxRetries(999)).toBe(false);
+    it("returns false for a projectId that isn't queued", async () => {
+      expect(await hasExceededMaxRetries(999)).toBe(false);
     });
 
-    it("returns false while retryCount is below MAX_RETRIES (default 10)", () => {
-      enqueue(1, 10, 20, "reason");
-      for (let i = 0; i < 9; i++) incrementRetry(1, "still failing");
+    it("returns false while retryCount is below MAX_RETRIES (default 10)", async () => {
+      await enqueue(1, 10, 20, "reason");
+      for (let i = 0; i < 9; i++) await incrementRetry(1, "still failing");
 
-      expect(getQueueSnapshot()[0].retryCount).toBe(9);
-      expect(hasExceededMaxRetries(1)).toBe(false);
+      expect((await getQueueSnapshot())[0].retryCount).toBe(9);
+      expect(await hasExceededMaxRetries(1)).toBe(false);
     });
 
-    it("returns true once retryCount reaches MAX_RETRIES (default 10)", () => {
-      enqueue(1, 10, 20, "reason");
-      for (let i = 0; i < 10; i++) incrementRetry(1, "still failing");
+    it("returns true once retryCount reaches MAX_RETRIES (default 10)", async () => {
+      await enqueue(1, 10, 20, "reason");
+      for (let i = 0; i < 10; i++) await incrementRetry(1, "still failing");
 
-      expect(getQueueSnapshot()[0].retryCount).toBe(10);
-      expect(hasExceededMaxRetries(1)).toBe(true);
+      expect((await getQueueSnapshot())[0].retryCount).toBe(10);
+      expect(await hasExceededMaxRetries(1)).toBe(true);
     });
 
-    it("records the last error message", () => {
-      enqueue(1, 10, 20, "reason");
-      incrementRetry(1, "RPC timeout");
-      incrementRetry(1, "RPC timeout again");
+    it("records the last error message", async () => {
+      await enqueue(1, 10, 20, "reason");
+      await incrementRetry(1, "RPC timeout");
+      await incrementRetry(1, "RPC timeout again");
 
-      expect(getQueueSnapshot()[0].lastError).toBe("RPC timeout again");
+      expect((await getQueueSnapshot())[0].lastError).toBe("RPC timeout again");
     });
   });
 
   describe("getQueueSnapshot", () => {
-    it("returns queued items without removing them", () => {
-      enqueue(1, 10, 20, "reason");
-      enqueue(2, 10, 20, "reason");
+    it("returns queued items without removing them", async () => {
+      await enqueue(1, 10, 20, "reason");
+      await enqueue(2, 10, 20, "reason");
 
-      const snapshot = getQueueSnapshot();
+      const snapshot = await getQueueSnapshot();
 
       expect(snapshot.map((i) => i.projectId)).toEqual([1, 2]);
-      expect(getQueueSize()).toBe(2);
+      expect(await getQueueSize()).toBe(2);
     });
   });
 
@@ -124,18 +124,18 @@ describe("tx-queue", () => {
     try {
       await jest.isolateModulesAsync(async () => {
         const queue = await import("../lib/tx-queue");
-        const recordFailure = (projectId: number) => {
-          queue.enqueue(projectId, 10, 20, "RPC unavailable");
-          queue.incrementRetry(projectId, `timeout for ${projectId}`);
-          queue.moveToDeadLetter(projectId);
+        const recordFailure = async (projectId: number) => {
+          await queue.enqueue(projectId, 10, 20, "RPC unavailable");
+          await queue.incrementRetry(projectId, `timeout for ${projectId}`);
+          await queue.moveToDeadLetter(projectId);
         };
 
-        recordFailure(30);
-        recordFailure(10);
-        expect(queue.getDeadLetterItems().map((item) => item.projectId)).toEqual([30, 10]);
+        await recordFailure(30);
+        await recordFailure(10);
+        expect((await queue.getDeadLetterItems()).map((item) => item.projectId)).toEqual([30, 10]);
 
-        recordFailure(20);
-        const retained = queue.getDeadLetterItems();
+        await recordFailure(20);
+        const retained = await queue.getDeadLetterItems();
         expect(retained.map((item) => item.projectId)).toEqual([10, 20]);
         expect(retained[1]).toMatchObject({ attempts: 1, lastError: "timeout for 20" });
       });
@@ -146,50 +146,50 @@ describe("tx-queue", () => {
   });
 
   describe("regression: retry-and-drop after one failed attempt (#532)", () => {
-    it("BUG (pinned): dequeue()-then-catch silently drops a retry — incrementRetry and hasExceededMaxRetries become no-ops once the item is dequeued", () => {
-      enqueue(1, 10, 20, "RPC unavailable");
+    it("BUG (pinned): dequeue()-then-catch silently drops a retry — incrementRetry and hasExceededMaxRetries become no-ops once the item is dequeued", async () => {
+      await enqueue(1, 10, 20, "RPC unavailable");
 
-      const item = dequeue(); // <-- removes it immediately, as the old cron did
+      const item = await dequeue(); // <-- removes it immediately, as the old cron did
       expect(item?.projectId).toBe(1);
-      expect(getQueueSize()).toBe(0);
+      expect(await getQueueSize()).toBe(0);
 
-      incrementRetry(item!.projectId, "RPC timeout");
-      expect(hasExceededMaxRetries(item!.projectId)).toBe(false);
+      await incrementRetry(item!.projectId, "RPC timeout");
+      expect(await hasExceededMaxRetries(item!.projectId)).toBe(false);
 
-      expect(getQueueSize()).toBe(0);
-      expect(getQueueSnapshot()).toEqual([]);
+      expect(await getQueueSize()).toBe(0);
+      expect(await getQueueSnapshot()).toEqual([]);
     });
 
-    it("FIX: reading via getQueueSnapshot() (no removal) lets a failed attempt stay queued and its retry count accumulate", () => {
-      enqueue(1, 10, 20, "RPC unavailable");
+    it("FIX: reading via await getQueueSnapshot() (no removal) lets a failed attempt stay queued and its retry count accumulate", async () => {
+      await enqueue(1, 10, 20, "RPC unavailable");
 
-      const [item] = getQueueSnapshot(); // <-- does NOT remove it
+      const [item] = await getQueueSnapshot(); // <-- does NOT remove it
       expect(item.projectId).toBe(1);
-      expect(getQueueSize()).toBe(1);
+      expect(await getQueueSize()).toBe(1);
 
-      incrementRetry(item.projectId, "RPC timeout");
+      await incrementRetry(item.projectId, "RPC timeout");
 
-      expect(getQueueSize()).toBe(1);
-      expect(hasExceededMaxRetries(item.projectId)).toBe(false);
-      expect(getQueueSnapshot()[0].retryCount).toBe(1);
-      expect(getQueueSnapshot()[0].lastError).toBe("RPC timeout");
+      expect(await getQueueSize()).toBe(1);
+      expect(await hasExceededMaxRetries(item.projectId)).toBe(false);
+      expect((await getQueueSnapshot())[0].retryCount).toBe(1);
+      expect((await getQueueSnapshot())[0].lastError).toBe("RPC timeout");
     });
 
-    it("FIX: an item that keeps failing is only removed once it exceeds MAX_RETRIES, not after one attempt", () => {
-      enqueue(1, 10, 20, "RPC unavailable");
+    it("FIX: an item that keeps failing is only removed once it exceeds MAX_RETRIES, not after one attempt", async () => {
+      await enqueue(1, 10, 20, "RPC unavailable");
 
       for (let attempt = 1; attempt <= 10; attempt++) {
-        const [item] = getQueueSnapshot();
+        const [item] = await getQueueSnapshot();
         expect(item).toBeDefined();
 
-        incrementRetry(item.projectId, `attempt ${attempt} failed`);
+        await incrementRetry(item.projectId, `attempt ${attempt} failed`);
 
-        if (hasExceededMaxRetries(item.projectId)) {
-          remove(item.projectId);
+        if (await hasExceededMaxRetries(item.projectId)) {
+          await remove(item.projectId);
         }
       }
 
-      expect(getQueueSize()).toBe(0);
+      expect(await getQueueSize()).toBe(0);
     });
   });
 });

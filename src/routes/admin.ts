@@ -228,7 +228,7 @@ router.post(
                 // an RPC blip were silently dropped. Mirror the cron path:
                 // put the scores on the shared tx-queue so runTxQueueRetry
                 // picks them up (#833).
-                enqueue(
+                await enqueue(
                   projectId,
                   scoreResult.creditQuality,
                   scoreResult.greenImpact,
