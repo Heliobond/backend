@@ -125,6 +125,21 @@ jobs:
       - name: Test the security checks
         run: node --test 'scripts/*.test.mjs'
 
+  container-build:
+    name: Build production container
+    needs: security-gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build production image
+        run: docker build --target production --tag heliobond-backend:ci .
+
   openapi-client:
     needs: security-gates
     runs-on: ubuntu-latest
