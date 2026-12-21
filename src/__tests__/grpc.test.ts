@@ -543,6 +543,19 @@ describe("gRPC transport credentials", () => {
     expect(() => startGrpcServer(0)).toThrow("requires both GRPC_TLS_CERT and GRPC_TLS_KEY");
   });
 
+  it("signals readiness only after bind succeeds", () => {
+    const bind = jest.spyOn(grpc.Server.prototype, "bindAsync").mockImplementation(() => {});
+    const onBound = jest.fn();
+    const onError = jest.fn();
+    const server = startGrpcServer(0, onError, onBound);
+
+    expect(onBound).not.toHaveBeenCalled();
+    const callback = bind.mock.calls[0][2];
+    callback(null, 50051);
+    expect(onBound).toHaveBeenCalledWith(server);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
   it.each(["", "ca"])("passes the configured certificates and client authentication mode to gRPC (%s)", (ca) => {
     jest.replaceProperty(process, "env", {
       ...process.env,

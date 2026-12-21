@@ -28,7 +28,7 @@ jest.mock("../lib/db", () => ({
 }));
 
 jest.mock("../lib/migrations", () => ({
-  getMigrationHealth: jest.fn(async () => ({ pending: 0, applied: 5 })),
+  getMigrationHealth: jest.fn(async () => ({ status: "healthy", pending_count: 0, applied_count: 5 })),
 }));
 
 jest.mock("../lib/feature-flags", () => ({
@@ -39,6 +39,7 @@ import { getHealth, getReadiness, recordCronRun } from "../lib/health";
 import * as stellar from "../lib/stellar";
 import * as satellite from "../lib/satellite-sources";
 import * as db from "../lib/db";
+import { getMigrationHealth } from "../lib/migrations";
 
 describe("health endpoint dependency checks (#277)", () => {
   beforeEach(() => {
@@ -180,6 +181,15 @@ describe("health endpoint dependency checks (#277)", () => {
         rpc_circuit: true,
       });
       expect(db.pool.query).toHaveBeenCalledWith("SELECT 1");
+    });
+
+    it("keeps traffic off a database with pending migrations", async () => {
+      (getMigrationHealth as jest.Mock).mockResolvedValueOnce({ status: "degraded", pending_count: 1 });
+      const readiness = await getReadiness();
+      expect(readiness).toMatchObject({
+        status: "not_ready",
+        checks: { database: true, migrations: false },
+      });
     });
 
     it("returns not_ready when the database query fails", async () => {

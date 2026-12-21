@@ -3,6 +3,7 @@ import express, { Express } from "express";
 import adminRouter from "../routes/admin";
 import iotRouter from "../routes/iot";
 import { errorHandler } from "../middleware/errors";
+import { requireAdminBearer } from "../middleware/requireAdminBearer";
 import { getHealth } from "../lib/health";
 import { pool as dbPool } from "../lib/db";
 
@@ -85,6 +86,20 @@ describe("error response consistency", () => {
       });
     } finally {
       configModule.config.ADMIN_API_KEY = original;
+    }
+  });
+
+  it("returns a structured error when shared admin bearer auth lacks a key", async () => {
+    const env = jest.replaceProperty(process, "env", { ...process.env, ADMIN_API_KEY: "" });
+    try {
+      const app = express();
+      app.get("/", requireAdminBearer, (_req, res) => res.sendStatus(204));
+      const res = await request(app).get("/").expect(500);
+      expect(res.body).toEqual({
+        error: { code: "server_misconfigured", message: "ADMIN_API_KEY is not set" },
+      });
+    } finally {
+      env.restore();
     }
   });
 
