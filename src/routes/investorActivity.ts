@@ -36,11 +36,13 @@ router.get("/:address/activity", async (req: Request, res: Response, next: NextF
       limit = parsed;
     }
 
+    const indexedThroughLedger = await indexer.getIndexedThroughLedger();
     const page = await indexer.getActivity(address, cursor, limit);
     res.json({
       address,
       events: page.events,
       next_cursor: page.next_cursor,
+      indexed_through_ledger: indexedThroughLedger,
     });
   } catch (error) {
     next(error);
@@ -83,11 +85,13 @@ router.get(
         limit = parsed;
       }
 
+      const indexedThroughLedger = await indexer.getIndexedThroughLedger();
       const page = await indexer.getPendingWithdrawals(address, cursor, limit);
       res.json({
         address,
         pending_withdrawals: page.withdrawals,
         next_cursor: page.next_cursor,
+        indexed_through_ledger: indexedThroughLedger,
       });
     } catch (error) {
       next(error);

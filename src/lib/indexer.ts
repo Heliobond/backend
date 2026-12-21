@@ -486,6 +486,12 @@ export class EventIndexer {
     return Number(res.rows[0].last_ledger);
   }
 
+  /** Read the durable progress for the same source used by investor queries. */
+  async getIndexedThroughLedger(): Promise<number | null> {
+    this.requirePersistence();
+    return (await this.loadCursor()) || null;
+  }
+
   /** Persist the last processed ledger. */
   private async saveCursor(ledger: number): Promise<void> {
     await pool.query(
@@ -539,61 +545,57 @@ export class EventIndexer {
         // ledger sequence number (e.g. "12345678") is not a valid hash and will
         // never match a real transaction, so the old loop silently discovered
         // nothing. getEvents() is the correct RPC surface for this use-case.
-        interface GetEventsResponse {
-          events?: unknown[];
-        }
         const vaultContract = config.INVESTMENT_VAULT_CONTRACT_ID;
         const registryContract = config.PROJECT_REGISTRY_CONTRACT_ID;
         const contractIds = [vaultContract, registryContract].filter(Boolean);
-        const eventsResponse = (await (
-          client as unknown as {
-            getEvents: (params: {
-              startLedger: number;
-              filters: Array<{ type: string; contractIds?: string[] }>;
-            }) => Promise<GetEventsResponse>;
+        const filters: rpc.Api.EventFilter[] = [{ type: "contract", ...(contractIds.length ? { contractIds } : {}) }];
+        const limit = 200;
+        let cursor: string | undefined;
+        while (true) {
+          const page: rpc.Api.GetEventsResponse = await client.getEvents(
+            cursor ? { cursor, filters, limit } : { startLedger, filters, limit },
+          );
+          const rawEvents: unknown[] = Array.isArray(page?.events) ? page.events : [];
+
+          // Collect unique (txHash, ledger) pairs so we call processTransaction
+          // once per transaction, not once per event inside that transaction.
+          const seen = new Map<string, { ledger: number; fromVault: boolean }>();
+          for (const event of rawEvents) {
+            const e = event as Record<string, unknown>;
+            const txHash =
+              typeof e.txHash === "string" && e.txHash.trim()
+                ? e.txHash.trim()
+                : typeof e.transactionHash === "string" && e.transactionHash.trim()
+                  ? e.transactionHash.trim()
+                  : null;
+            const eventLedger =
+              typeof e.ledger === "number"
+                ? e.ledger
+                : typeof e.ledgerSequence === "number"
+                  ? e.ledgerSequence
+                  : null;
+
+            if (txHash && eventLedger !== null && eventLedger <= endLedger) {
+              const contract = e.contractId instanceof Contract ? e.contractId.contractId() : e.contractId;
+              const fromVault = !vaultContract || contract === vaultContract;
+              const previous = seen.get(txHash);
+              seen.set(txHash, { ledger: eventLedger, fromVault: fromVault || previous?.fromVault === true });
+            }
           }
-        ).getEvents({
-          startLedger,
-          filters: [{ type: "contract", ...(contractIds.length ? { contractIds } : {}) }],
-        })) as GetEventsResponse;
 
-        const rawEvents: unknown[] = Array.isArray(eventsResponse?.events)
-          ? eventsResponse.events
-          : [];
-
-        // Collect unique (txHash, ledger) pairs so we call processTransaction
-        // once per transaction, not once per event inside that transaction.
-        const seen = new Map<string, { ledger: number; fromVault: boolean }>();
-        for (const event of rawEvents) {
-          const e = event as Record<string, unknown>;
-          const txHash =
-            typeof e.txHash === "string" && e.txHash.trim()
-              ? e.txHash.trim()
-              : typeof e.transactionHash === "string" && e.transactionHash.trim()
-                ? e.transactionHash.trim()
-                : null;
-          const eventLedger =
-            typeof e.ledger === "number"
-              ? e.ledger
-              : typeof e.ledgerSequence === "number"
-                ? e.ledgerSequence
-                : null;
-
-          if (txHash && eventLedger !== null) {
-            const contract = e.contractId instanceof Contract ? e.contractId.contractId() : e.contractId;
-            const fromVault = !vaultContract || contract === vaultContract;
-            const previous = seen.get(txHash);
-            seen.set(txHash, { ledger: eventLedger, fromVault: fromVault || previous?.fromVault === true });
+          for (const [txHash, event] of seen) {
+            await this.processTransaction(client, txHash, event.ledger, event.fromVault);
           }
+
+          const lastLedger = page?.events?.at(-1)?.ledger;
+          if (rawEvents.length < limit || (lastLedger !== undefined && lastLedger > endLedger)) break;
+          if (!page.cursor || cursor === page.cursor) throw new Error("Vault event pagination did not advance");
+          cursor = page.cursor;
         }
 
-        for (const [txHash, event] of seen) {
-          await this.processTransaction(client, txHash, event.ledger, event.fromVault);
-        }
-
+        if (this.persistenceEnabled) await this.saveCursor(endLedger);
         this.store.cursor = endLedger;
         this.store.lastUpdated = Date.now();
-        if (this.persistenceEnabled) await this.saveCursor(endLedger);
       });
     } catch (err) {
       logger.error("[indexer] poll failed", logger.formatError(err));
@@ -610,7 +612,10 @@ export class EventIndexer {
   ): Promise<void> {
     try {
       const tx = await client.getTransaction(txHash);
-      if (!tx) return;
+      if (!tx || tx.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
+        if (this.persistenceEnabled) throw new Error("Indexed transaction is unavailable");
+        return;
+      }
 
       // Creator-onboarding: a confirmed create_project links the on-chain
       // project id back to the approved application (#771).
@@ -691,6 +696,7 @@ export class EventIndexer {
         this.evictIfNeeded();
       }
     } catch (err) {
+      if (this.persistenceEnabled) throw err;
       logger.debug(`[indexer] could not process tx ${txHash}`, logger.formatError(err));
     }
   }

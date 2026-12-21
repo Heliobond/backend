@@ -129,6 +129,51 @@ describe("poll() cursor", () => {
     expect(save?.[1]).toEqual([SOURCE, 500]);
   });
 
+  it("consumes all event pages before persisting the indexed-through ledger", async () => {
+    const event = { txHash: "tx1", ledger: 310, contractId: "vault-a" };
+    mockClient.getEvents
+      .mockResolvedValueOnce({ events: Array(200).fill(event), cursor: "rpc-next" })
+      .mockResolvedValueOnce({ events: [{ ...event, txHash: "tx2" }], cursor: "rpc-last" });
+    mockClient.getTransaction.mockImplementation(async () => ({
+      source: ADDRESS,
+      events: [{ type: "deposit", amount: "1", shares: "2" }],
+    }));
+    await indexer.poll();
+
+    expect(mockClient.getEvents).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ cursor: "rpc-next" }),
+    );
+    expect(query.mock.calls.slice(1).map(([sql]) => sql.match(/INSERT INTO (\w+)/)?.[1])).toEqual([
+      "vault_events",
+      "vault_events",
+      "indexer_cursor",
+    ]);
+    expect(query.mock.calls.at(-1)?.[1]).toEqual([SOURCE, 500]);
+  });
+
+  it("keeps the durable watermark unchanged if a vault event write fails", async () => {
+    query
+      .mockResolvedValueOnce({ rows: [{ last_ledger: "300" }] })
+      .mockRejectedValueOnce(new Error("write unavailable"));
+    mockClient.getEvents.mockResolvedValueOnce({
+      events: [{ txHash: "tx1", ledger: 310, contractId: "vault-a" }],
+    });
+    mockClient.getTransaction.mockResolvedValueOnce({
+      source: ADDRESS,
+      events: [{ type: "deposit", amount: "1", shares: "2" }],
+    });
+
+    await indexer.poll();
+    expect(indexer.getStore().cursor).toBe(300);
+    expect(query.mock.calls.some(([sql]) => sql.includes("INSERT INTO indexer_cursor"))).toBe(
+      false,
+    );
+    query.mockResolvedValueOnce({ rows: [{ last_ledger: "300" }] });
+    await expect(indexer.getIndexedThroughLedger()).resolves.toBe(300);
+    expect(query.mock.calls.at(-1)?.[1]).toEqual([SOURCE]);
+  });
+
   it("backfills from the configured start ledger when nothing is persisted", async () => {
     cfg.VAULT_EVENT_INDEXER_START_LEDGER = 120;
     await indexer.poll();

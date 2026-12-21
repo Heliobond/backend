@@ -87,7 +87,9 @@ jest.mock("../config", () => ({
   },
 }));
 
-import { recordScoreHistory } from "../lib/history";
+import { sendAlertIfSignificant } from "../lib/email";
+import { broadcastScoreUpdate } from "../lib/websocket";
+import { getHistory, recordScoreHistory } from "../lib/history";
 import { triggerWebhooks } from "../lib/webhooks";
 import { runHourlyScoreUpdate } from "../lib/scoreUpdateCron";
 import { resetIdempotencyState } from "../lib/scoreService";
@@ -143,6 +145,22 @@ describe("runHourlyScoreUpdate (cron job execution flow)", () => {
     expect(updateImpactScore).toHaveBeenNthCalledWith(1, 1, 85, 70, expect.any(String));
     expect(updateImpactScore).toHaveBeenNthCalledWith(2, 2, 85, 70, expect.any(String));
     expect(updateImpactScore).toHaveBeenNthCalledWith(3, 3, 85, 70, expect.any(String));
+    expect(recordCronRun).toHaveBeenCalledWith("score-update", "success");
+  });
+
+  it("counts a confirmed update as successful and broadcasts even when the alert fails", async () => {
+    jest.mocked(getTotalProjects).mockResolvedValueOnce(1);
+    jest.mocked(getHistory).mockReturnValueOnce([
+      { project_id: 1, credit_quality: 50, green_impact: 60, timestamp: 1 },
+      { project_id: 1, credit_quality: 85, green_impact: 70, timestamp: 2 },
+    ]);
+    jest.mocked(sendAlertIfSignificant).mockRejectedValueOnce(new Error("email unavailable"));
+
+    await runHourlyScoreUpdate();
+
+    expect(sendAlertIfSignificant).toHaveBeenCalled();
+    expect(markFailed).not.toHaveBeenCalled();
+    expect(broadcastScoreUpdate).toHaveBeenCalledWith(expect.objectContaining({ project_id: 1 }));
     expect(recordCronRun).toHaveBeenCalledWith("score-update", "success");
   });
 

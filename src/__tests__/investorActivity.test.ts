@@ -5,7 +5,11 @@ import { errorHandler, ApiError } from "../middleware/errors";
 import { indexer } from "../lib/indexer";
 
 jest.mock("../lib/indexer", () => ({
-  indexer: { getActivity: jest.fn(), getPendingWithdrawals: jest.fn() },
+  indexer: {
+    getActivity: jest.fn(),
+    getPendingWithdrawals: jest.fn(),
+    getIndexedThroughLedger: jest.fn().mockResolvedValue(900),
+  },
 }));
 
 const getActivity = indexer.getActivity as jest.Mock;
@@ -25,8 +29,19 @@ describe("GET /v1/investors/:address/activity", () => {
   it("returns the page from the indexer with the default limit", async () => {
     getActivity.mockResolvedValue({ events: [{ tx_hash: "t1" }], next_cursor: "abc" });
     const res = await request(app).get(`/v1/investors/${ADDRESS}/activity`).expect(200);
-    expect(res.body).toEqual({ address: ADDRESS, events: [{ tx_hash: "t1" }], next_cursor: "abc" });
+    expect(res.body).toEqual({
+      address: ADDRESS,
+      events: [{ tx_hash: "t1" }],
+      next_cursor: "abc",
+      indexed_through_ledger: 900,
+    });
     expect(getActivity).toHaveBeenCalledWith(ADDRESS, null, 50);
+  });
+
+  it("returns a null watermark for an empty source that has not indexed a ledger", async () => {
+    jest.mocked(indexer.getIndexedThroughLedger).mockResolvedValueOnce(null);
+    const response = await request(app).get(`/v1/investors/${ADDRESS}/activity`).expect(200);
+    expect(response.body).toMatchObject({ events: [], indexed_through_ledger: null });
   });
 
   it("passes a trimmed cursor and explicit limit through", async () => {
@@ -71,6 +86,7 @@ describe("GET /v1/investors/:address/pending-withdrawals", () => {
       address: ADDRESS,
       pending_withdrawals: [{ tx_hash: "q1", shares: 5 }],
       next_cursor: "next",
+      indexed_through_ledger: 900,
     });
     expect(getPending).toHaveBeenCalledWith(ADDRESS, null, 50);
   });
