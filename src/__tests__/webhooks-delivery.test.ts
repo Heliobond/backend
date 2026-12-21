@@ -14,12 +14,14 @@ jest.mock("../config", () => {
     config: {
       ...actual.config,
       WEBHOOK_DELIVERY_TIMEOUT_MS: 20,
+      WEBHOOK_STALE_THRESHOLD_MS: 60_000,
       WEBHOOK_MAX_CONCURRENT_DELIVERIES: 2,
     },
   };
 });
 import { createHmac, timingSafeEqual } from "node:crypto";
 import {
+  cleanupStaleWebhooks,
   deliverWebhooks,
   getWebhook,
   getWebhookDeliveryQueueStats,
@@ -170,6 +172,44 @@ describe("deliverWebhooks", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(getWebhook(id)?.consecutive_failures).toBe(1);
   });
+
+  it.each([204, 503])(
+    "keeps a stale registration deleted when in-flight delivery returns HTTP %i",
+    async (status) => {
+      const id = register(0);
+      const webhook = getWebhook(id);
+      if (!webhook) throw new Error("webhook was not registered");
+      webhook.created_at = new Date(Date.now() - 120_000).toISOString();
+
+      let finishFetch!: (response: Response) => void;
+      const pendingResponse = new Promise<Response>((resolve) => {
+        finishFetch = resolve;
+      });
+      const fetchStarted = new Promise<void>((resolve) => {
+        fetchMock.mockImplementationOnce(() => {
+          resolve();
+          return pendingResponse;
+        });
+      });
+
+      const delivery = deliverWebhooks({ event: "test" });
+      await fetchStarted;
+      try {
+        expect(getWebhookDeliveryQueueStats()).toEqual({ active: 1, queued: 0 });
+        cleanupStaleWebhooks();
+        expect(getWebhook(id)).toBeUndefined();
+        expect(getWebhookDeliveryQueueStats()).toEqual({ active: 1, queued: 0 });
+      } finally {
+        finishFetch(new Response(null, { status }));
+        await delivery;
+      }
+
+      expect(getWebhook(id)).toBeUndefined();
+      expect(getWebhookDeliveryQueueStats()).toEqual({ active: 0, queued: 0 });
+      await deliverWebhooks({ event: "next" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("caps the number of concurrent deliveries", async () => {
     for (let i = 0; i < 5; i++) register(0);
