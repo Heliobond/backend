@@ -33,6 +33,54 @@ describe("sanitizeInputs", () => {
     expect(next).toHaveBeenCalled();
   });
 
+  it("preserves markup and primitive values through nested body objects and arrays", () => {
+    const body = {
+      report: {
+        title: "<b>Quarterly report</b>",
+        sections: [{ notes: ["<em>50 < 60 & rising</em>", 42, false, null] }],
+      },
+    };
+    req.body = body;
+
+    sanitizeInputs(req, res, next);
+
+    expect(next).toHaveBeenCalledWith();
+    expect(req.body).toEqual(body);
+  });
+
+  it("drops reserved keys from objects inside nested arrays", () => {
+    req.body = JSON.parse(
+      '{"report":{"sections":[{"notes":{"__proto__":{},"constructor":{},"prototype":{},"text":"<b>Note</b>"}}]}}',
+    );
+
+    sanitizeInputs(req, res, next);
+
+    expect(next).toHaveBeenCalledWith();
+    expect(Object.keys(req.body.report.sections[0].notes)).toEqual(["text"]);
+    expect(req.body.report.sections[0].notes.text).toBe("<b>Note</b>");
+  });
+
+  it("rejects oversized strings at nested leaves", () => {
+    req.body = { report: { sections: [{ notes: ["a".repeat(10_001)] }] } };
+
+    sanitizeInputs(req, res, next);
+
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ code: "input_too_long" }));
+  });
+
+  it("rejects a value beyond the nesting limit even when it contains ordinary prose", () => {
+    req.body = { report: { sections: [{ notes: [{ text: "A note" }] }] } };
+
+    sanitizeInputs(req, res, next);
+
+    expect(next).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: "invalid_input",
+        message: "Request body exceeds the maximum nesting depth",
+      }),
+    );
+  });
+
   it("does not reject ordinary prose with dashes, comments or placeholders", () => {
     req.body = {
       prose: "don't do this -- see docs",
