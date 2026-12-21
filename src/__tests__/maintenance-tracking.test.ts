@@ -310,6 +310,22 @@ describe("maintenance tracking API routes", () => {
     expect(res.text).toContain("action_type,priority");
   });
 
+  it("quotes user-entered text when exporting a maintenance task to CSV", async () => {
+    const title = '<b>Inspect, then mark "complete"</b>';
+    const created = await request(app)
+      .post("/api/maintenance/tasks")
+      .send({ ...validTask, title })
+      .expect(201);
+    expect(created.body.title).toBe(title);
+
+    const res = await request(app).get("/api/maintenance/tasks?format=csv").expect(200);
+
+    expect(res.headers["content-type"]).toMatch(/^text\/csv\b/);
+    expect(res.text.split("\n")[1]).toContain(
+      ',"<b>Inspect, then mark ""complete""</b>","cleaning",',
+    );
+  });
+
   it("POST /api/maintenance/tasks/generate/:id — generates tasks from recommendation", async () => {
     const res = await request(app)
       .post("/api/maintenance/tasks/generate/1")

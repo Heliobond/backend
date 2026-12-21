@@ -416,6 +416,7 @@ function resolveGrpcCredentials(): grpc.ServerCredentials {
 export function startGrpcServer(
   port: number = 50051,
   handleBindError: (err: NodeJS.ErrnoException, port: number | string) => void = handleListenError,
+  onBound?: (server: grpc.Server) => void,
 ): grpc.Server {
   const credentials = resolveGrpcCredentials();
   const server = new grpc.Server({
@@ -437,6 +438,7 @@ export function startGrpcServer(
       return;
     }
     logger.info(`[gRPC] Server running on 0.0.0.0:${boundPort}`);
+    onBound?.(server);
   });
 
   return server;

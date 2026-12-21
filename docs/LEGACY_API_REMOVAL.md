@@ -1,9 +1,9 @@
 # Removing the legacy `/api/*` routes
 
 `/api/*` is deprecated in favour of `/v1/*` and sunsets on **2027-01-01T00:00:00Z**
-(see `src/middleware/versioning.ts`). The two mount tables have already drifted
-(e.g. `/api/portfolio` requires `apiKeyAuth`, `/v1/portfolio` does not; admin
-mounts differ), so removing the legacy table shrinks the surface to secure and test.
+(see `src/middleware/versioning.ts`). Consolidating on `/v1` reduces the route
+surface to maintain, secure, and test. Both portfolio mounts require an API key.
+The `/v1/admin` mount also applies request signing.
 
 ## Phases
 

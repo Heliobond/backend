@@ -115,6 +115,36 @@ describe("tx-queue", () => {
     });
   });
 
+  it("evicts the oldest dead letter only after the configured cap is exceeded", async () => {
+    const env = jest.replaceProperty(process, "env", {
+      ...process.env,
+      TX_QUEUE_DEAD_LETTER_MAX: "2",
+    });
+    const clock = jest.spyOn(Date, "now").mockReturnValue(1000);
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const queue = await import("../lib/tx-queue");
+        const recordFailure = async (projectId: number) => {
+          await queue.enqueue(projectId, 10, 20, "RPC unavailable");
+          await queue.incrementRetry(projectId, `timeout for ${projectId}`);
+          await queue.moveToDeadLetter(projectId);
+        };
+
+        await recordFailure(30);
+        await recordFailure(10);
+        expect((await queue.getDeadLetterItems()).map((item) => item.projectId)).toEqual([30, 10]);
+
+        await recordFailure(20);
+        const retained = await queue.getDeadLetterItems();
+        expect(retained.map((item) => item.projectId)).toEqual([10, 20]);
+        expect(retained[1]).toMatchObject({ attempts: 1, lastError: "timeout for 20" });
+      });
+    } finally {
+      clock.mockRestore();
+      env.restore();
+    }
+  });
+
   describe("regression: retry-and-drop after one failed attempt (#532)", () => {
     it("BUG (pinned): dequeue()-then-catch silently drops a retry — incrementRetry and hasExceededMaxRetries become no-ops once the item is dequeued", async () => {
       await enqueue(1, 10, 20, "RPC unavailable");

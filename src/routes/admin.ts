@@ -48,7 +48,7 @@ export function requestTimeoutMiddleware(timeoutMs: number = REQUEST_TIMEOUT_MS)
 
 router.use(requestTimeoutMiddleware(ADMIN_REQUEST_TIMEOUT_MS));
 
-// Bearer token auth — enforced when ADMIN_API_KEY env var is set
+// Admin routes fail closed when ADMIN_API_KEY is missing.
 router.use((req: Request, res: Response, next: NextFunction) => {
   const apiKey = config.ADMIN_API_KEY;
   if (!apiKey) {

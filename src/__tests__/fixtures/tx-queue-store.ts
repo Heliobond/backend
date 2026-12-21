@@ -80,7 +80,6 @@ export function getQueueSnapshot(): QueueItem[] {
 // on-chain submission cannot be duplicated.
 
 /** Maximum number of dead-letter items kept in memory (oldest evicted first). */
-const DEAD_LETTER_MAX = parseInt(process.env.TX_QUEUE_DEAD_LETTER_MAX ?? "200", 10);
 
 export interface DeadLetterItem {
   projectId: number;
@@ -114,6 +113,7 @@ export function moveToDeadLetter(projectId: number): void {
     failedAt: Date.now(),
   });
 
+  const DEAD_LETTER_MAX = parseInt(process.env.TX_QUEUE_DEAD_LETTER_MAX ?? "200", 10);
   if (deadLetter.length > DEAD_LETTER_MAX) {
     deadLetter.splice(0, deadLetter.length - DEAD_LETTER_MAX);
   }
