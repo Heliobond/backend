@@ -1,7 +1,12 @@
 import { evaluateScoreInputs } from "./scoreService";
 import { withProjectLock } from "./request-queue";
 import { updateImpactScore, DuplicateSubmissionError } from "./registry";
-import { generateIdempotencyKey, checkIdempotency, removeIdempotencyKey } from "./idempotency";
+import {
+  generateIdempotencyKey,
+  checkIdempotency,
+  completeIdempotencyKey,
+  removeIdempotencyKey,
+} from "./idempotency";
 import {
   getQueueSize,
   getQueueSnapshot,
@@ -57,23 +62,27 @@ export async function runTxQueueRetry(): Promise<void> {
     await withProjectLock(item.projectId, async () => {
       if (!isCurrentQueueItem(item)) return;
       const idempotencyKey = generateIdempotencyKey(item.projectId);
-      let reservedKey = false;
+      let reservation: string | undefined;
       try {
         // Generate an idempotency key for this retry so a queued transaction
         // that was already submitted on-chain is not double-submitted.
-        const { isDuplicate } = checkIdempotency(idempotencyKey);
-        if (isDuplicate) {
+        const decision = await checkIdempotency(idempotencyKey);
+        if (decision.isDuplicate) {
+          if (!decision.completed) {
+            skipped++;
+            return;
+          }
           logger.info(
             `[cron] tx-queue: project ${item.projectId} skipped — already submitted this hour (key=${idempotencyKey})`,
           );
           remove(item.projectId);
           duplicates.push(item.projectId);
         } else {
-          reservedKey = true;
+          reservation = decision.reservation;
           const evaluation = await evaluateScoreInputs(item.projectId);
           if ("reason" in evaluation) {
             logger.info(`[cron] tx-queue: project ${item.projectId} skipped: ${evaluation.reason}`);
-            removeIdempotencyKey(idempotencyKey);
+            await removeIdempotencyKey(idempotencyKey, reservation);
             skipped++;
             return;
           }
@@ -84,6 +93,8 @@ export async function runTxQueueRetry(): Promise<void> {
             fresh.green_impact,
             idempotencyKey,
           );
+          await completeIdempotencyKey(idempotencyKey, reservation);
+          reservation = undefined;
           remove(item.projectId);
           succeeded.push(item.projectId);
           logger.info(
@@ -100,7 +111,7 @@ export async function runTxQueueRetry(): Promise<void> {
           duplicates.push(item.projectId);
         } else {
           const errMsg = err instanceof Error ? err.message : String(err);
-          if (reservedKey) removeIdempotencyKey(idempotencyKey);
+          if (reservation) await removeIdempotencyKey(idempotencyKey, reservation);
           incrementRetry(item.projectId, errMsg);
 
           if (hasExceededMaxRetries(item.projectId)) {

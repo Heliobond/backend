@@ -30,6 +30,7 @@ jest.mock("../lib/scoring", () => ({
 jest.mock("../lib/idempotency", () => ({
   generateIdempotencyKey: jest.fn(),
   checkIdempotency: jest.fn(),
+  completeIdempotencyKey: jest.fn(),
   removeIdempotencyKey: jest.fn(),
   clearIdempotencyStore: jest.fn(),
 }));
@@ -132,7 +133,7 @@ describe("runTxQueueRetry", () => {
       green_impact: 72,
     });
     mockGenerateIdempotencyKey.mockReturnValue("idempotency-key-1");
-    mockCheckIdempotency.mockReturnValue({ isDuplicate: false });
+    mockCheckIdempotency.mockResolvedValue({ isDuplicate: false, reservation: "lease" });
     mockUpdateImpactScore.mockResolvedValue("tx_hash_abc123");
 
     await runTxQueueRetry();
@@ -147,19 +148,24 @@ describe("runTxQueueRetry", () => {
       enqueue(1, 80, 70, "RPC unavailable");
       mockIsRpcAvailable.mockReturnValue(true);
       mockGetSolarData.mockReturnValue({
-        power_output_kw: 750, efficiency_pct: 75, max_power_kw: 1000, timestamp: Date.now(),
+        power_output_kw: 750,
+        efficiency_pct: 75,
+        max_power_kw: 1000,
+        timestamp: Date.now(),
       });
       mockFetchSatelliteWithFallback.mockResolvedValue({
-        forest_density_pct: 50, ndvi_score: 0.5,
+        forest_density_pct: 50,
+        ndvi_score: 0.5,
         timestamp: Date.now() - (condition === "stale" ? 24 * 3600_000 : 0),
-        source: "test", dataSource: condition === "stale" ? "live" : condition,
+        source: "test",
+        dataSource: condition === "stale" ? "live" : condition,
       });
       mockGenerateIdempotencyKey.mockReturnValue("retry-key");
-      mockCheckIdempotency.mockReturnValue({ isDuplicate: false });
+      mockCheckIdempotency.mockResolvedValue({ isDuplicate: false, reservation: "lease" });
       await runTxQueueRetry();
 
       expect(mockUpdateImpactScore).not.toHaveBeenCalled();
-      expect(removeIdempotencyKey).toHaveBeenCalledWith("retry-key");
+      expect(removeIdempotencyKey).toHaveBeenCalledWith("retry-key", "lease");
       expect(getQueueSnapshot()[0]?.retryCount).toBe(0);
     },
   );
@@ -186,7 +192,7 @@ describe("runTxQueueRetry", () => {
       green_impact: 72,
     });
     mockGenerateIdempotencyKey.mockReturnValue("idempotency-key-1");
-    mockCheckIdempotency.mockReturnValue({ isDuplicate: true }); // <-- duplicate
+    mockCheckIdempotency.mockResolvedValue({ isDuplicate: true, recordedAt: 0, completed: true }); // <-- duplicate
 
     await runTxQueueRetry();
 
@@ -216,7 +222,7 @@ describe("runTxQueueRetry", () => {
       green_impact: 72,
     });
     mockGenerateIdempotencyKey.mockReturnValue("idempotency-key-1");
-    mockCheckIdempotency.mockReturnValue({ isDuplicate: false });
+    mockCheckIdempotency.mockResolvedValue({ isDuplicate: false, reservation: "lease" });
     mockUpdateImpactScore.mockRejectedValue(
       new DuplicateSubmissionError("Already submitted", Date.now()),
     );
@@ -248,7 +254,7 @@ describe("runTxQueueRetry", () => {
       green_impact: 72,
     });
     mockGenerateIdempotencyKey.mockReturnValue("idempotency-key-1");
-    mockCheckIdempotency.mockReturnValue({ isDuplicate: false });
+    mockCheckIdempotency.mockResolvedValue({ isDuplicate: false, reservation: "lease" });
     mockUpdateImpactScore.mockRejectedValue(new Error("RPC timeout"));
 
     await runTxQueueRetry();
@@ -287,7 +293,7 @@ describe("runTxQueueRetry", () => {
       green_impact: 72,
     });
     mockGenerateIdempotencyKey.mockReturnValue("idempotency-key-1");
-    mockCheckIdempotency.mockReturnValue({ isDuplicate: false });
+    mockCheckIdempotency.mockResolvedValue({ isDuplicate: false, reservation: "lease" });
     mockUpdateImpactScore.mockRejectedValue(new Error("RPC timeout"));
 
     await runTxQueueRetry();
@@ -325,7 +331,7 @@ describe("runTxQueueRetry", () => {
       green_impact: 72,
     });
     mockGenerateIdempotencyKey.mockReturnValue("idempotency-key-1");
-    mockCheckIdempotency.mockReturnValue({ isDuplicate: false });
+    mockCheckIdempotency.mockResolvedValue({ isDuplicate: false, reservation: "lease" });
     mockUpdateImpactScore.mockRejectedValue(new Error("RPC timeout"));
 
     await runTxQueueRetry();
@@ -358,7 +364,7 @@ describe("runTxQueueRetry", () => {
       green_impact: 72,
     });
     mockGenerateIdempotencyKey.mockImplementation((id) => `idempotency-key-${id}`);
-    mockCheckIdempotency.mockReturnValue({ isDuplicate: false });
+    mockCheckIdempotency.mockResolvedValue({ isDuplicate: false, reservation: "lease" });
     mockUpdateImpactScore.mockResolvedValue("tx_hash_abc123");
 
     await runTxQueueRetry();
@@ -394,7 +400,7 @@ describe("runTxQueueRetry", () => {
     mockGenerateIdempotencyKey.mockReturnValue("idempotency-key-1");
     // First call: duplicate (deferred item was "submitted" earlier this hour)
     // After idempotency fix: should return false after window expires
-    mockCheckIdempotency.mockReturnValue({ isDuplicate: false });
+    mockCheckIdempotency.mockResolvedValue({ isDuplicate: false, reservation: "lease" });
     mockUpdateImpactScore.mockResolvedValue("tx_hash_abc123");
 
     await runTxQueueRetry();

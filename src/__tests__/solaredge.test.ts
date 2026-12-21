@@ -1,6 +1,7 @@
 import { SolarEdgeProvider } from "../providers/solaredge";
 import { clearProjectCredentials, setProjectCredentials } from "../providers/registry";
-import { resetIdempotencyState, updateScoreForProject } from "../lib/scoreService";
+import { updateScoreForProject } from "../lib/scoreService";
+import { resetIdempotencyState } from "./fixtures/idempotency-store";
 import * as ledger from "../lib/registry";
 import * as satellite from "../lib/satellite-sources";
 

@@ -3,7 +3,7 @@ import express from "express";
 import adminRouter from "../routes/admin";
 import { errorHandler } from "../middleware/errors";
 import { setAuditSink, writeAuditLog } from "../lib/audit-logger";
-import { resetIdempotencyState } from "../lib/scoreService";
+import { resetIdempotencyState } from "./fixtures/idempotency-store";
 import * as registry from "../lib/registry";
 import * as iot from "../routes/iot";
 

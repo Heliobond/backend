@@ -26,7 +26,7 @@ import * as scoring from "../lib/scoring";
 import * as history from "../lib/history";
 import * as webhooks from "../lib/webhooks";
 import * as txQueue from "../lib/tx-queue";
-import { clearIdempotencyStore } from "../lib/idempotency";
+import { resetIdempotencyState } from "./fixtures/idempotency-store";
 
 jest.mock("../config", () => ({
   config: { PROJECT_REGISTRY_CONTRACT_ID: "dummy-registry-id", IDEMPOTENCY_TTL_MS: 3_600_000 },
@@ -75,7 +75,7 @@ describe("batch score-update deferred + idempotency (#833)", () => {
   beforeEach(() => {
     app = buildApp();
     jest.clearAllMocks();
-    clearIdempotencyStore();
+    resetIdempotencyState();
 
     (iot.getSolarData as jest.Mock).mockReturnValue({
       efficiency_pct: 80,

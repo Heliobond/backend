@@ -8,7 +8,12 @@ import { getConfiguredSolarScoreInput } from "../lib/scoreService";
 import { updateImpactScore, getTotalProjects, RpcDegradedError } from "../lib/registry";
 import { withProjectLock } from "../lib/request-queue";
 import { tryBeginUpdate, markCompleted, markFailed } from "../lib/duplicate-detection";
-import { generateIdempotencyKey, checkIdempotency } from "../lib/idempotency";
+import {
+  generateIdempotencyKey,
+  checkIdempotency,
+  completeIdempotencyKey,
+  removeIdempotencyKey,
+} from "../lib/idempotency";
 import { enqueue } from "../lib/tx-queue";
 import { badRequest, maxProjectId, errorBody } from "../middleware/errors";
 import { parseContractError } from "../lib/contractErrors";
@@ -81,13 +86,13 @@ router.post("/score-update", async (req: Request, res: Response) => {
         // Match the key scoreService.updateScoreForProject uses so both
         // paths collide in the same store (#833).
         const idempotencyKey = generateIdempotencyKey(projectId);
-        const { isDuplicate, recordedAt } = checkIdempotency(idempotencyKey);
-        if (isDuplicate) {
+        const decision = await checkIdempotency(idempotencyKey);
+        if (decision.isDuplicate) {
           markCompleted(projectId, lockToken);
           return {
             project_id: projectId,
             skipped: true,
-            skip_reason: `duplicate submission rejected — key="${idempotencyKey}" recordedAt=${recordedAt}`,
+            skip_reason: `duplicate submission rejected — key="${idempotencyKey}" recordedAt=${decision.recordedAt}`,
           };
         }
 
@@ -100,6 +105,7 @@ router.post("/score-update", async (req: Request, res: Response) => {
             idempotencyKey,
           );
         } catch (updateErr) {
+          await removeIdempotencyKey(idempotencyKey, decision.reservation);
           if (updateErr instanceof RpcDegradedError) {
             // Queue the scores for later retry. Previously this path
             // recorded history and fired investor webhooks with
@@ -113,6 +119,7 @@ router.post("/score-update", async (req: Request, res: Response) => {
           }
           throw updateErr;
         }
+        await completeIdempotencyKey(idempotencyKey, decision.reservation);
         recordScoreHistory(projectId, scores.credit_quality, scores.green_impact);
         triggerWebhooks({ project_id: projectId, ...scores, tx_hash, timestamp: Date.now() });
         markCompleted(projectId, lockToken);
