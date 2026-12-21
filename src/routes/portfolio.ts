@@ -9,8 +9,8 @@ const router = Router();
 interface PortfolioEvent {
   id: string;
   type: VaultEvent["type"];
-  amount: number;
-  shares: number;
+  amount: VaultEvent["amount"];
+  shares: VaultEvent["shares"];
   timestamp: number;
   txHash: string;
 }

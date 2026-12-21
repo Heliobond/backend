@@ -13,8 +13,8 @@ export interface VaultEvent {
   id: string;
   type: VaultEventType;
   address: string;
-  amount: number;
-  shares: number;
+  amount: number | string;
+  shares: number | string;
   timestamp: number;
   ledger: number;
   txHash: string;
@@ -124,6 +124,11 @@ function toExactAmount(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const decimal = value.trim();
   return /^-?\d+(?:\.\d+)?$/.test(decimal) ? decimal : null;
+}
+
+function toPortfolioAmount(value: string): number | string {
+  const amount = Number(value);
+  return Math.abs(amount) <= Number.MAX_SAFE_INTEGER && String(amount) === value ? amount : value;
 }
 
 function parseVaultEvent(rawEvent: unknown, sourceAccount: string | null): ExactVaultEvent | null {
@@ -705,8 +710,8 @@ export class EventIndexer {
             id: eventId,
             type: parsed.type,
             address: parsed.address,
-            amount: Number(parsed.amount),
-            shares: Number(parsed.shares),
+            amount: toPortfolioAmount(parsed.amount),
+            shares: toPortfolioAmount(parsed.shares),
             timestamp,
             ledger,
             txHash,
