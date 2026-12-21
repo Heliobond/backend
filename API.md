@@ -546,9 +546,8 @@ Portfolio-level aggregated impact and credit quality metrics across projects.
 ### `GET /v1/portfolio/:address`
 
 Vault position and indexed deposit and withdrawal history for a Stellar address.
-Event `amount` and `shares` are emitted as JSON numbers when they round-trip
-within JavaScript’s safe numeric range. Larger or otherwise non-round-trippable
-values are returned as exact decimal strings.
+Event `amount` and `shares` are JSON numbers when they can round-trip within
+JavaScript's safe numeric range. Other values are returned as exact decimal strings.
 
 **Auth:** An API key is required on both the `/v1` and legacy `/api` mounts
 (`401 unauthorized` without one).
@@ -1233,7 +1232,12 @@ Query: `token=<unsubscribe_token>` (URL-encoded).
 Responses:
 - `200 {"unsubscribed": true}` on success.
 - `400` when the token is missing.
-- `404` when the token is unknown or already used.
+- `404` when the token is malformed.
+
+When the previous signing secret is configured, links issued with it still
+unsubscribe recipients during the rotation grace window (seven days by
+default). GET and one-click POST both return `200 {"unsubscribed": true}`
+when an old link removes the subscription during that window.
 
 ### `POST /v1/email/unsubscribe`
 
@@ -1501,7 +1505,7 @@ Reports response compression efficiency and byte savings.
 
 ### `GET /v1/admin/flags`, `GET /v1/admin/flags/:name`, `POST /v1/admin/flags/load`, `POST /v1/admin/flags/merge`, `GET /v1/admin/flags/analytics`
 
-Feature flag management and evaluation context analytics.
+See the [feature flag operations guide](docs/FEATURE_FLAGS.md) for authentication, rollout rules, analytics, rollback, and retirement.
 
 ---
 
@@ -1845,38 +1849,49 @@ mutation UpdateProjectScore {
 
 ## 22. gRPC Service
 
-High-performance gRPC service listening on port `50051`. Authenticates callers via gRPC metadata headers (`authorization` or `x-api-key`).
+The service is `heliobond.HeliobondService` and listens on `GRPC_PORT` (default `50051`).
+Use the [canonical proto](src/proto/heliobond.proto) to generate client stubs or load it with your gRPC client's proto loader.
 
-### Service Definition
+### Connection and authentication
 
-```protobuf
-syntax = "proto3";
+Send `x-api-key: <key>` or `authorization: Bearer <key>` as metadata on every RPC, including when opening a stream.
+The `x-api-key` value takes precedence if both are present. The server accepts valid consumer keys and the configured admin key.
+Missing, invalid, and revoked keys return `UNAUTHENTICATED`. A consumer key over quota receives `RESOURCE_EXHAUSTED` with `retry-after` trailing metadata in seconds.
+The server authenticates and charges consumer quota once per RPC when a stream opens.
 
-package heliobond;
+Use plaintext for a local plaintext listener. For TLS, configure `GRPC_TLS_CERT` and `GRPC_TLS_KEY` on the server and configure the client to trust the server's certificate.
+Setting `GRPC_TLS_CA` also requires a trusted client certificate and its private key for mutual TLS. API-key metadata is required with either transport.
 
-service HeliobondService {
-  rpc GetProjectScore(ProjectRequest) returns (ProjectResponse);
-  rpc StreamProjectScores(StreamRequest) returns (stream ProjectResponse);
-  rpc ChatProjectScores(stream ProjectRequest) returns (stream ProjectResponse);
-}
+### Methods
 
-message ProjectRequest {
-  int32 project_id = 1;
-}
+| RPC | Request and response | Behavior |
+| --- | --- | --- |
+| `GetProjectScore` | `ProjectRequest` → `ProjectResponse` | Returns one project score. An ID outside the current project range returns `NOT_FOUND`. |
+| `StreamProjectScores` | `StreamRequest` → stream of `ProjectResponse` | Subscribes to live score updates across projects. Set `include_initial_snapshot` to `true` to receive current project records first. |
+| `ChatProjectScores` | stream of `ProjectRequest` → stream of `ProjectResponse` | Returns one response per request in request order. The server pauses intake during lookups and response backpressure. An out-of-range ID yields a response with zero scores. Half-close the request stream after the last request to finish the call once pending responses are sent. |
 
-message StreamRequest {
-  repeated int32 project_ids = 1;
-}
+`ProjectRequest.project_id` is a 32-bit integer. Score records include integer `credit_quality` and `green_impact` scores, solar and satellite metrics as doubles, and a 64-bit `timestamp` in Unix milliseconds. Use your client's 64-bit integer representation for timestamps. Protobuf JSON represents them as decimal strings.
 
-message ProjectResponse {
-  int32 project_id = 1;
-  double credit_quality = 2;
-  double green_impact = 3;
-  double power_output_kw = 4;
-  double efficiency_pct = 5;
-  int64 timestamp = 6;
-}
+For an initial snapshot, a message with `snapshot_complete: true` marks the boundary between snapshot records and live updates.
+Updates arriving while the snapshot is sent are buffered and follow that marker. Treat the marker as a control message.
+The snapshot is limited to 1,000 projects and 15 seconds. An oversized snapshot or a full live-update buffer returns `RESOURCE_EXHAUSTED`, and a snapshot timeout returns `DEADLINE_EXCEEDED`.
+Cancel the live stream when updates are no longer needed.
+
+### Client examples
+
+From the repository root, use `grpcurl` with `GRPC_API_KEY` set to a valid key. Load the proto explicitly and pass protobuf JSON using the lower-camel-case field names.
+
+```sh
+grpcurl -plaintext -import-path src/proto -proto heliobond.proto \
+  -H "x-api-key: $GRPC_API_KEY" -d '{"projectId":1}' \
+  localhost:50051 heliobond.HeliobondService/GetProjectScore
+
+grpcurl -plaintext -import-path src/proto -proto heliobond.proto \
+  -H "x-api-key: $GRPC_API_KEY" -d '{"includeInitialSnapshot":true}' \
+  localhost:50051 heliobond.HeliobondService/StreamProjectScores
 ```
+
+For TLS, omit `-plaintext`. Pass `-cacert` for a private server CA and `-cert` and `-key` for mutual TLS.
 
 ---
 
@@ -1910,8 +1925,6 @@ In investor activity and pending withdrawals, `usdc` and `shares` are decimal st
 ### Vault indexer source changes
 
 Persisted vault activity is scoped to the configured Stellar network and investment vault contract. Apply database migrations before deploying. Existing unscoped events and the old cursor are retained for recovery, but excluded from active results because their source cannot be verified. The indexer backfills each source from its configured start ledger using available RPC history. Clients should restart pagination after a source change or upgrade.
-
-Bidirectional gRPC score requests are processed one at a time per stream, with responses in request order. The server pauses intake while a lookup is running or the response stream is backpressured.
 
 Investor activity and pending-withdrawal responses include `indexed_through_ledger`, the durable watermark for the configured network and investment vault. It is `null` until that source has a checkpoint. An empty page alone does not imply the indexer has caught up. Compare the watermark with the network's latest ledger.
 

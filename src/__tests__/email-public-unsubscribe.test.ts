@@ -8,6 +8,7 @@ import {
   buildUnsubscribeToken,
   buildUnsubscribeUrl,
   buildListUnsubscribeHeaders,
+  listSubscribers,
   sendAlertIfSignificant,
   sendDigest,
   setThresholds,
@@ -67,6 +68,35 @@ describe("public email unsubscribe (#763)", () => {
       .expect(200)
       .expect({ unsubscribed: true });
   });
+
+  it.each(["get", "post"] as const)(
+    "%s removes the subscriber using a pre-rotation token during the grace window",
+    async (method) => {
+      const previousSecret = "test-secret-before-rotation";
+      const env = jest.replaceProperty(process, "env", {
+        ...process.env,
+        EMAIL_UNSUBSCRIBE_SECRET: previousSecret,
+      });
+      try {
+        const { unsubscribe_token: token } = subscribe("rotation@example.com", "weekly");
+        process.env.EMAIL_UNSUBSCRIBE_SECRET = "test-secret-after-rotation";
+        process.env.EMAIL_UNSUBSCRIBE_PREVIOUS_SECRET = previousSecret;
+        process.env.EMAIL_UNSUBSCRIBE_ROTATION_START_MS = String(Date.now());
+        process.env.EMAIL_UNSUBSCRIBE_GRACE_MS = "60000";
+        expect(buildUnsubscribeToken("rotation@example.com")).not.toBe(token);
+
+        const endpoint = "/v1/email/unsubscribe";
+        const response =
+          method === "get"
+            ? request(app).get(endpoint).query({ token })
+            : request(app).post(endpoint).send({ token });
+        await response.expect(200).expect({ unsubscribed: true });
+        expect(listSubscribers()).toEqual([]);
+      } finally {
+        env.restore();
+      }
+    },
+  );
 
   it("returns 404 for an unknown or already-used token", async () => {
     await request(app).get("/v1/email/unsubscribe?token=deadbeef").expect(404);

@@ -126,6 +126,11 @@ function toExactAmount(value: unknown): string | null {
   return /^-?\d+(?:\.\d+)?$/.test(decimal) ? decimal : null;
 }
 
+function toPortfolioAmount(value: string): number | string {
+  const amount = Number(value);
+  return Math.abs(amount) <= Number.MAX_SAFE_INTEGER && String(amount) === value ? amount : value;
+}
+
 function parseVaultEvent(rawEvent: unknown, sourceAccount: string | null): ExactVaultEvent | null {
   if (!rawEvent || typeof rawEvent !== "object") return null;
 
@@ -188,13 +193,6 @@ function parseVaultEvent(rawEvent: unknown, sourceAccount: string | null): Exact
     amount,
     shares,
   };
-}
-
-function toPortfolioAmount(value: string): number | string {
-  const numeric = Number(value);
-  return Math.abs(numeric) <= Number.MAX_SAFE_INTEGER && String(numeric) === value
-    ? numeric
-    : value;
 }
 
 function decodeVaultContractEvent(event: xdr.ContractEvent): ExactVaultEvent | null {

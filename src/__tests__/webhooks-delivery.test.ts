@@ -14,11 +14,14 @@ jest.mock("../config", () => {
     config: {
       ...actual.config,
       WEBHOOK_DELIVERY_TIMEOUT_MS: 20,
+      WEBHOOK_STALE_THRESHOLD_MS: 60_000,
       WEBHOOK_MAX_CONCURRENT_DELIVERIES: 2,
     },
   };
 });
+import { createHmac, timingSafeEqual } from "node:crypto";
 import {
+  cleanupStaleWebhooks,
   deliverWebhooks,
   getWebhook,
   getWebhookDeliveryQueueStats,
@@ -57,6 +60,31 @@ afterAll(() => {
 });
 
 describe("deliverWebhooks", () => {
+  it("delivers a signature a receiver can verify against the exact UTF-8 body", async () => {
+    const id = register(0);
+    let receivedBody: Buffer | undefined;
+    fetchMock.mockImplementation(async (url, init) => {
+      const request = new Request(url, init);
+      receivedBody = Buffer.from(await request.arrayBuffer());
+      const signature = request.headers.get("X-Heliobond-Signature") ?? "";
+      const expected = `sha256=${createHmac("sha256", SECRET).update(receivedBody).digest("hex")}`;
+      const actualBytes = Buffer.from(signature);
+      const expectedBytes = Buffer.from(expected);
+      const verified =
+        actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes);
+      return new Response(null, { status: verified ? 204 : 401 });
+    });
+
+    await deliverWebhooks({ event: "score.updated", project: "Énergie solaire" });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(receivedBody).toEqual(
+      Buffer.from('{"event":"score.updated","project":"Énergie solaire"}'),
+    );
+    expect(getWebhook(id)?.consecutive_failures).toBe(0);
+    expect(getWebhook(id)?.last_triggered_at).toBeDefined();
+  });
+
   it.each([400, 401, 403, 404, 405, 409, 410, 422])(
     "does not retry a permanent HTTP %i rejection",
     async (status) => {
@@ -144,6 +172,44 @@ describe("deliverWebhooks", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(getWebhook(id)?.consecutive_failures).toBe(1);
   });
+
+  it.each([204, 503])(
+    "keeps a stale registration deleted when in-flight delivery returns HTTP %i",
+    async (status) => {
+      const id = register(0);
+      const webhook = getWebhook(id);
+      if (!webhook) throw new Error("webhook was not registered");
+      webhook.created_at = new Date(Date.now() - 120_000).toISOString();
+
+      let finishFetch!: (response: Response) => void;
+      const pendingResponse = new Promise<Response>((resolve) => {
+        finishFetch = resolve;
+      });
+      const fetchStarted = new Promise<void>((resolve) => {
+        fetchMock.mockImplementationOnce(() => {
+          resolve();
+          return pendingResponse;
+        });
+      });
+
+      const delivery = deliverWebhooks({ event: "test" });
+      await fetchStarted;
+      try {
+        expect(getWebhookDeliveryQueueStats()).toEqual({ active: 1, queued: 0 });
+        cleanupStaleWebhooks();
+        expect(getWebhook(id)).toBeUndefined();
+        expect(getWebhookDeliveryQueueStats()).toEqual({ active: 1, queued: 0 });
+      } finally {
+        finishFetch(new Response(null, { status }));
+        await delivery;
+      }
+
+      expect(getWebhook(id)).toBeUndefined();
+      expect(getWebhookDeliveryQueueStats()).toEqual({ active: 0, queued: 0 });
+      await deliverWebhooks({ event: "next" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("caps the number of concurrent deliveries", async () => {
     for (let i = 0; i < 5; i++) register(0);
