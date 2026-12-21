@@ -2,8 +2,21 @@ import request from "supertest";
 import express, { Express } from "express";
 import adminRouter from "../routes/admin";
 import iotRouter from "../routes/iot";
+import apiKeysRouter from "../routes/apiKeys";
+import batchRouter from "../routes/batch";
+import chainsRouter from "../routes/chains";
+import { publicEmailRouter } from "../routes/email";
+import maintenanceRouter from "../routes/maintenance";
+import metadataRouter from "../routes/metadata";
+import { publicNotificationsRouter } from "../routes/notifications";
+import panelsRouter from "../routes/panels";
+import rolesRouter from "../routes/roles";
+import satelliteSourcesRouter from "../routes/satellite-sources";
+import scoringFormulasRouter from "../routes/scoring-formulas";
+import webhooksRouter from "../routes/webhooks";
 import { errorHandler } from "../middleware/errors";
 import { requireAdminBearer } from "../middleware/requireAdminBearer";
+import { requireApiKeyRole } from "../middleware/requireApiKeyRole";
 import { getHealth } from "../lib/health";
 import { pool as dbPool } from "../lib/db";
 
@@ -101,6 +114,53 @@ describe("error response consistency", () => {
     } finally {
       env.restore();
     }
+  });
+
+  it.each([
+    ["get", "/webhooks/unknown", "/webhooks", webhooksRouter],
+    ["delete", "/api-keys/unknown", "/api-keys", apiKeysRouter],
+    ["get", "/batch/unknown/status", "/batch", batchRouter],
+    ["delete", "/roles/unknown", "/roles", rolesRouter],
+    ["get", "/metadata/99999", "/metadata", metadataRouter],
+    ["get", "/panels/99999", "/panels", panelsRouter],
+    ["get", "/maintenance/tasks/unknown", "/maintenance", maintenanceRouter],
+    ["get", "/notifications/confirm?token=unknown", "/notifications", publicNotificationsRouter],
+    ["get", "/email/unsubscribe?token=invalid", "/email", publicEmailRouter],
+    ["get", "/chains/unknown", "/chains", chainsRouter],
+    ["get", "/scoring-formulas/unknown", "/scoring-formulas", scoringFormulasRouter],
+    ["patch", "/satellite-sources/unknown", "/satellite-sources", satelliteSourcesRouter],
+  ] as const)("returns the shared envelope for %s %s", async (method, endpoint, mount, router) => {
+    const app = express();
+    app.use(express.json());
+    app.use(mount, router);
+    app.use(errorHandler);
+
+    const env = jest.replaceProperty(process, "env", { ...process.env, ADMIN_API_KEY: "test-key" });
+    try {
+      const call = request(app)[method](endpoint).set("Authorization", "Bearer test-key");
+      if (method === "patch") call.send({ enabled: false });
+      const res = await call.expect(404);
+      expect(res.body).toEqual({ error: { code: "not_found", message: expect.any(String) } });
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("returns the shared envelope for insufficient API key roles", async () => {
+    const app = express();
+    app.get("/", requireApiKeyRole("admin:write"), (_req, res) => res.sendStatus(204));
+    const res = await request(app).get("/").expect(403);
+    expect(res.body).toEqual({ error: { code: "forbidden", message: expect.any(String) } });
+  });
+
+  it("returns a snake-case error code for unexpected failures", async () => {
+    const app = express();
+    app.get("/", () => {
+      throw new Error("unexpected");
+    });
+    app.use(errorHandler);
+    const res = await request(app).get("/").expect(500);
+    expect(res.body).toEqual({ error: { code: "internal_error", message: expect.any(String) } });
   });
 
   it("does not add an error property to the health check payload", async () => {
