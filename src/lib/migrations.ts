@@ -261,37 +261,32 @@ export async function getMigrationHealth(): Promise<{
   const check = async () => {
     const knex = getKnexInstance();
     const appliedNames = await getAppliedMigrations(knex);
-    const pendingNames = await getPendingMigrations(knex);
-    const validation = await validateMigrations();
+    const migrationId = (filename: string) => filename.replace(/\.(ts|js)$/, "");
+    const appliedIds = new Set(appliedNames.map(migrationId));
+    const availableIds = new Set(listMigrationFiles().map(migrationId));
+    const missing = appliedNames.filter((name) => !availableIds.has(migrationId(name)));
+    const pendingCount = [...availableIds].filter((id) => !appliedIds.has(id)).length;
 
     const status: "healthy" | "degraded" | "unhealthy" =
-      validation.missing.length > 0
-        ? "unhealthy"
-        : pendingNames.length > 0
-          ? "degraded"
-          : "healthy";
+      missing.length > 0 ? "unhealthy" : pendingCount > 0 ? "degraded" : "healthy";
 
     return {
       status,
       applied_count: appliedNames.length,
-      pending_count: pendingNames.length,
-      last_migration: appliedNames[appliedNames.length - 1] ?? null,
-      missing_files: validation.missing,
+      pending_count: pendingCount,
+      last_migration: appliedNames.at(-1) ?? null,
+      missing_files: missing,
     };
   };
 
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const timeout = new Promise<never>((_, reject) => {
-      const timer = setTimeout(
-        () =>
-          reject(
-            new Error(
-              `Migration health check timeout after ${appConfig.HEALTH_CHECK_TIMEOUT_MS}ms`,
-            ),
-          ),
+      timer = setTimeout(
+        () => reject(new Error(`Migration health check timeout after ${appConfig.HEALTH_CHECK_TIMEOUT_MS}ms`)),
         appConfig.HEALTH_CHECK_TIMEOUT_MS,
       );
-      if (typeof timer.unref === "function") timer.unref();
+      timer.unref();
     });
     return await Promise.race([check(), timeout]);
   } catch (err) {
@@ -299,5 +294,7 @@ export async function getMigrationHealth(): Promise<{
       error: err instanceof Error ? err.message : String(err),
     });
     return fallback;
+  } finally {
+    clearTimeout(timer);
   }
 }

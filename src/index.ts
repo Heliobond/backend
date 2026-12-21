@@ -665,23 +665,22 @@ function bootstrap(): void {
     // Then start gRPC server
     try {
       grpcServer = await new Promise<grpc.Server>((resolve, reject) => {
-        const server = startGrpcServer(config.GRPC_PORT, (err, port) => {
-          logger.error("[startup] gRPC server bind failed", {
-            ...logger.formatError(err),
-            port,
-          });
-          // Clean up HTTP server if gRPC fails
-          httpServer.close(() => {
-            logger.info("[startup] HTTP server closed due to gRPC bind failure");
-          });
-          reject(err);
-        });
-        // Give gRPC server a moment to bind before considering it successful
-        setTimeout(() => resolve(server), 100);
+        startGrpcServer(
+          config.GRPC_PORT,
+          (err, port) => {
+            logger.error("[startup] gRPC server bind failed", { ...logger.formatError(err), port });
+            reject(err);
+          },
+          resolve,
+        );
       });
       logger.info("[startup] gRPC server started successfully");
     } catch (err) {
-      logger.error("[startup] coordinated startup failed, exiting");
+      logger.error("[startup] coordinated startup failed, exiting", logger.formatError(err));
+      await new Promise<void>((resolve) => {
+        httpServer.close(() => resolve());
+        httpServer.closeAllConnections();
+      });
       process.exit(1);
     }
 
