@@ -92,7 +92,7 @@ import { broadcastScoreUpdate } from "../lib/websocket";
 import { getHistory, recordScoreHistory } from "../lib/history";
 import { triggerWebhooks } from "../lib/webhooks";
 import { runHourlyScoreUpdate } from "../lib/scoreUpdateCron";
-import { resetIdempotencyState } from "../lib/scoreService";
+import { resetIdempotencyState } from "./fixtures/idempotency-store";
 import {
   getTotalProjects,
   isRegistryPaused,

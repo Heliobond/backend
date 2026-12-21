@@ -4,8 +4,10 @@ import * as iot from "../lib/iot";
 import * as satelliteSources from "../lib/satellite-sources";
 import * as scoring from "../lib/scoring";
 import * as registry from "../lib/registry";
-import { resetIdempotencyState, updateScoreForProject } from "../lib/scoreService";
-import { checkIdempotency, getIdempotencyStoreSize } from "../lib/idempotency";
+import { updateScoreForProject } from "../lib/scoreService";
+import { resetIdempotencyState } from "./fixtures/idempotency-store";
+import { checkIdempotency } from "../lib/idempotency";
+import { getIdempotencyStoreSize } from "./fixtures/idempotency-store";
 import { config } from "../config";
 import { oracleScoreAge } from "../lib/prometheus";
 
@@ -72,43 +74,52 @@ describe("idempotency key behavior", () => {
     const ttl = config.IDEMPOTENCY_TTL_MS;
     const t0 = 1_000_000;
 
-    it("still rejects the key exactly at the TTL boundary", () => {
+    it("still rejects the key exactly at the TTL boundary", async () => {
       const nowSpy = jest.spyOn(Date, "now");
 
       nowSpy.mockReturnValue(t0);
-      expect(checkIdempotency(key)).toEqual({ isDuplicate: false });
+      expect(await checkIdempotency(key)).toMatchObject({ isDuplicate: false });
 
       nowSpy.mockReturnValue(t0 + ttl);
-      expect(checkIdempotency(key)).toEqual({ isDuplicate: true, recordedAt: t0 });
+      expect(await checkIdempotency(key)).toEqual({
+        isDuplicate: true,
+        completed: false,
+        recordedAt: t0,
+      });
     });
 
-    it("accepts the same key once the TTL has elapsed", () => {
+    it("accepts the same key once the TTL has elapsed", async () => {
       const nowSpy = jest.spyOn(Date, "now");
 
       nowSpy.mockReturnValue(t0);
-      expect(checkIdempotency(key).isDuplicate).toBe(false);
+      expect((await checkIdempotency(key)).isDuplicate).toBe(false);
 
       nowSpy.mockReturnValue(t0 + ttl + 1);
-      expect(checkIdempotency(key)).toEqual({ isDuplicate: false });
+      expect(await checkIdempotency(key)).toMatchObject({ isDuplicate: false });
 
       // The re-recorded key is live again from the new timestamp.
-      expect(checkIdempotency(key)).toEqual({ isDuplicate: true, recordedAt: t0 + ttl + 1 });
+      expect(await checkIdempotency(key)).toEqual({
+        isDuplicate: true,
+        completed: false,
+        recordedAt: t0 + ttl + 1,
+      });
     });
 
-    it("sweeps only expired keys and keeps live ones", () => {
+    it("sweeps only expired keys and keeps live ones", async () => {
       const nowSpy = jest.spyOn(Date, "now");
       const liveKey = "score:43:0";
 
       nowSpy.mockReturnValue(t0);
-      checkIdempotency(key);
+      await checkIdempotency(key);
       nowSpy.mockReturnValue(t0 + Math.floor(ttl / 2));
-      checkIdempotency(liveKey);
+      await checkIdempotency(liveKey);
       expect(getIdempotencyStoreSize()).toBe(2);
 
       // `key` has expired; `liveKey` is still within its window.
       nowSpy.mockReturnValue(t0 + ttl + 1);
-      expect(checkIdempotency(liveKey)).toEqual({
+      expect(await checkIdempotency(liveKey)).toEqual({
         isDuplicate: true,
+        completed: false,
         recordedAt: t0 + Math.floor(ttl / 2),
       });
       expect(getIdempotencyStoreSize()).toBe(1);
@@ -116,7 +127,9 @@ describe("idempotency key behavior", () => {
   });
 
   it("releases idempotency key when submission defers due to RpcDegradedError (#830)", async () => {
-    jest.spyOn(registry, "updateImpactScore").mockRejectedValueOnce(new registry.RpcDegradedError("degraded"));
+    jest
+      .spyOn(registry, "updateImpactScore")
+      .mockRejectedValueOnce(new registry.RpcDegradedError("degraded"));
 
     const deferredResult = await updateScoreForProject(42);
     expect(deferredResult.status).toBe("deferred");

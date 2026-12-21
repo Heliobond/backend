@@ -2,7 +2,7 @@ import request from "supertest";
 import express, { Express } from "express";
 import adminRouter from "../routes/admin";
 import { errorHandler } from "../middleware/errors";
-import { resetIdempotencyState } from "../lib/scoreService";
+import { resetIdempotencyState } from "./fixtures/idempotency-store";
 import * as registry from "../lib/registry";
 import * as iot from "../routes/iot";
 import * as scoring from "../lib/scoring";

@@ -71,7 +71,7 @@ jest.mock("../config", () => ({
 }));
 
 import { runHourlyScoreUpdate } from "../lib/scoreUpdateCron";
-import { resetIdempotencyState } from "../lib/scoreService";
+import { resetIdempotencyState } from "./fixtures/idempotency-store";
 import { getTotalProjects, updateImpactScore, RpcDegradedError } from "../lib/registry";
 import { getSolarData } from "../lib/iot";
 import { fetchSatelliteWithFallback } from "../lib/satellite-sources";

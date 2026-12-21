@@ -3,7 +3,7 @@ import express, { Express } from "express";
 import iotRouter from "../routes/iot";
 import adminRouter from "../routes/admin";
 import { getHealth } from "../lib/health";
-import { resetIdempotencyState } from "../lib/scoreService";
+import { resetIdempotencyState } from "./fixtures/idempotency-store";
 import { errorHandler, notFoundHandler } from "../middleware/errors";
 import * as registry from "../lib/registry";
 import { pool as dbPool } from "../lib/db";

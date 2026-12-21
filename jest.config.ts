@@ -15,6 +15,7 @@ export default {
   testEnvironment: "node",
   testMatch: ["**/__tests__/**/*.{test,spec}.ts"],
   clearMocks: true,
+  setupFilesAfterEnv: ["<rootDir>/src/__tests__/fixtures/setup-idempotency.ts"],
   collectCoverageFrom: ["src/**/*.ts", "!src/**/__tests__/**"],
   coverageDirectory: "coverage",
   coverageReporters: ["text", "text-summary", "lcov", "json-summary"],

@@ -1,90 +1,41 @@
-/**
- * Idempotency guard for Stellar transaction submissions (#543).
- *
- * Generates a deterministic key per (projectId, hourSeed) so that every call
- * within the same clock-hour produces the same key. An in-memory Map holds
- * recently-seen keys with a configurable TTL; duplicate submissions within the
- * TTL window are rejected before they can reach the RPC layer.
- *
- * Key formula: `score:<projectId>:<hourSeed>`
- *   where hourSeed = Math.floor(Date.now() / 3_600_000)
- *
- * The TTL defaults to 3 600 000 ms (1 hour) and is controlled by the
- * IDEMPOTENCY_TTL_MS environment variable via config.
- */
-
+import { randomUUID } from "node:crypto";
 import { config } from "../config";
 import { logger } from "./logger";
+import { markCompleted, pruneExpired, release, reserve } from "./idempotency-store";
 
-interface IdempotencyEntry {
-  /** Unix timestamp (ms) when the key was first recorded. */
-  recordedAt: number;
-}
-
-/** In-memory store — lives for the lifetime of the process. */
-const store = new Map<string, IdempotencyEntry>();
-
-/**
- * Generate a deterministic idempotency key for a project score update.
- *
- * The key is stable within the same clock-hour, so every retry or duplicate
- * call within that window produces an identical key and will be rejected by
- * `checkIdempotency`.
- */
+/** The same project gets the same score submission key within a clock hour. */
 export function generateIdempotencyKey(projectId: number): string {
-  const hourSeed = Math.floor(Date.now() / 3_600_000);
-  return `score:${projectId}:${hourSeed}`;
+  return `score:${projectId}:${Math.floor(Date.now() / 3_600_000)}`;
 }
 
-/**
- * Check whether the key has already been seen within the TTL window.
- *
- * - Returns `{ isDuplicate: false }` and records the key when it is new.
- * - Returns `{ isDuplicate: true, recordedAt }` and logs a warning when the
- *   key was already seen within `IDEMPOTENCY_TTL_MS` milliseconds.
- *
- * Expired entries are pruned opportunistically on every call to keep memory
- * usage bounded without requiring a background timer.
- */
-export function checkIdempotency(key: string): { isDuplicate: boolean; recordedAt?: number } {
+type IdempotencyDecision =
+  | { isDuplicate: false; reservation: string }
+  | { isDuplicate: true; recordedAt: number; completed: boolean };
+
+export async function checkIdempotency(key: string): Promise<IdempotencyDecision> {
   const now = Date.now();
-  const ttl = config.IDEMPOTENCY_TTL_MS;
+  const reservation = randomUUID();
+  await pruneExpired(now);
+  const result = await reserve(key, reservation, now, config.IDEMPOTENCY_TTL_MS);
+  if (result.reservation === reservation) return { isDuplicate: false, reservation };
 
-  // Opportunistic sweep: remove keys whose TTL has elapsed.
-  for (const [storedKey, entry] of store.entries()) {
-    if (now - entry.recordedAt > ttl) {
-      store.delete(storedKey);
-    }
+  logger.warn(`[idempotency] duplicate submission for ${key}`, { recordedAt: result.recordedAt });
+  return { isDuplicate: true, recordedAt: result.recordedAt, completed: result.completed };
+}
+
+/** Once submitted, keep the reservation even if recording completion fails. */
+export async function completeIdempotencyKey(key: string, reservation: string): Promise<void> {
+  try {
+    await markCompleted(key, reservation);
+  } catch (err) {
+    logger.error("[idempotency] could not record completed submission", {
+      key,
+      ...logger.formatError(err),
+    });
   }
-
-  const existing = store.get(key);
-  if (existing) {
-    logger.warn(
-      `[idempotency] duplicate submission rejected — key="${key}" ` +
-        `first seen at ${new Date(existing.recordedAt).toISOString()} ` +
-        `(${now - existing.recordedAt}ms ago, TTL=${ttl}ms)`,
-    );
-    return { isDuplicate: true, recordedAt: existing.recordedAt };
-  }
-
-  store.set(key, { recordedAt: now });
-  return { isDuplicate: false };
 }
 
-/**
- * Manually remove a key from the store (e.g. after a confirmed on-chain
- * failure that should be retried in the next window).
- */
-export function removeIdempotencyKey(key: string): void {
-  store.delete(key);
-}
-
-/** Exposed for testing — returns the current number of live (non-expired) keys. */
-export function getIdempotencyStoreSize(): number {
-  return store.size;
-}
-
-/** Exposed for testing — clears the entire store. */
-export function clearIdempotencyStore(): void {
-  store.clear();
+/** Release only the reservation acquired by the caller. */
+export function removeIdempotencyKey(key: string, reservation: string): Promise<void> {
+  return release(key, reservation);
 }

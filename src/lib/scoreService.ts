@@ -5,14 +5,16 @@ import { fetchSatelliteWithFallback } from "./satellite-sources";
 import { computeScores } from "./scoring";
 import { detectAnomalies } from "./anomaly";
 import { updateImpactScore, RpcDegradedError } from "./registry";
-import { generateIdempotencyKey, checkIdempotency, removeIdempotencyKey, clearIdempotencyStore } from "./idempotency";
+import {
+  generateIdempotencyKey,
+  checkIdempotency,
+  completeIdempotencyKey,
+  removeIdempotencyKey,
+} from "./idempotency";
 import { logger } from "./logger";
 import { recordOracleScoreUpdate } from "./prometheus";
 
 /** Exposed for tests — delegates to the central idempotency store. */
-export function resetIdempotencyState(): void {
-  clearIdempotencyStore();
-}
 
 /**
  * Max age (ms) a solar/satellite reading may have before it is considered
@@ -75,12 +77,17 @@ export async function evaluateScoreInputs(
     return { reason: `stale solar reading (age ${solarAge}ms > max ${maxAge}ms)` };
   }
   if (satAge !== null && satAge > maxAge) {
-    logger.warn(`[score] skipping project ${projectId}: stale satellite reading`, { satAge, maxAge });
+    logger.warn(`[score] skipping project ${projectId}: stale satellite reading`, {
+      satAge,
+      maxAge,
+    });
     return { reason: `stale satellite reading (age ${satAge}ms > max ${maxAge}ms)` };
   }
   const dataSource = (satellite as { dataSource?: string }).dataSource;
   if (dataSource === "conservative-fallback") {
-    logger.warn(`[score] skipping project ${projectId}: satellite sources down, only conservative fallback available`);
+    logger.warn(
+      `[score] skipping project ${projectId}: satellite sources down, only conservative fallback available`,
+    );
     return { reason: "satellite sources unavailable (conservative fallback)" };
   }
   if (dataSource === "cache") {
@@ -103,7 +110,9 @@ export async function evaluateScoreInputs(
   }
   for (const alert of anomalyResult.anomalies) {
     logger.warn(`[score] project ${projectId}: non-blocking anomaly`, {
-      metric: alert.metric, type: alert.type, severity: alert.severity,
+      metric: alert.metric,
+      type: alert.type,
+      severity: alert.severity,
     });
   }
 
@@ -138,10 +147,7 @@ export interface ScoreUpdateSkipped {
 }
 
 export type ScoreUpdateResult =
-  | ScoreUpdateSuccess
-  | ScoreUpdateDeferred
-  | ScoreUpdateSkipped
-  | ScoreUpdateError;
+  ScoreUpdateSuccess | ScoreUpdateDeferred | ScoreUpdateSkipped | ScoreUpdateError;
 
 /**
  * Fetch IoT + satellite data, compute impact scores, and submit to the
@@ -156,32 +162,38 @@ export async function updateScoreForProject(projectId: number): Promise<ScoreUpd
 
   // Check at the service layer first — this catches duplicates even when the
   // underlying updateImpactScore is mocked in tests.
-  const { isDuplicate, recordedAt } = checkIdempotency(idempotencyKey);
-  if (isDuplicate) {
+  const decision = await checkIdempotency(idempotencyKey);
+  if (decision.isDuplicate) {
     return {
       status: "error",
       projectId,
       error:
         `duplicate submission rejected — key="${idempotencyKey}" ` +
-        `first seen at ${new Date(recordedAt!).toISOString()}`,
+        `first seen at ${new Date(decision.recordedAt).toISOString()}`,
     };
   }
 
   try {
     const evaluation = await evaluateScoreInputs(projectId);
     if ("reason" in evaluation) {
-      removeIdempotencyKey(idempotencyKey);
+      await removeIdempotencyKey(idempotencyKey, decision.reservation);
       return { status: "skipped", projectId, reason: evaluation.reason };
     }
     const { scores } = evaluation;
 
     let txHash: string;
     try {
-      txHash = await updateImpactScore(projectId, scores.credit_quality, scores.green_impact, idempotencyKey);
+      txHash = await updateImpactScore(
+        projectId,
+        scores.credit_quality,
+        scores.green_impact,
+        idempotencyKey,
+      );
+      await completeIdempotencyKey(idempotencyKey, decision.reservation);
       recordOracleScoreUpdate(projectId);
     } catch (updateErr) {
-      removeIdempotencyKey(idempotencyKey);
       if (updateErr instanceof RpcDegradedError) {
+        await removeIdempotencyKey(idempotencyKey, decision.reservation);
         return {
           status: "deferred",
           projectId,
@@ -200,7 +212,7 @@ export async function updateScoreForProject(projectId: number): Promise<ScoreUpd
       txHash,
     };
   } catch (err) {
-    removeIdempotencyKey(idempotencyKey);
+    await removeIdempotencyKey(idempotencyKey, decision.reservation);
     return { status: "error", projectId, error: String(err) };
   }
 }
