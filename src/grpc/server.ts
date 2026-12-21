@@ -99,19 +99,48 @@ function getProjectDetails(id: number) {
   };
 }
 
+function callLifetime(call: {
+  cancelled: boolean;
+  getDeadline(): grpc.Deadline;
+  on(event: "cancelled", listener: () => void): unknown;
+  off(event: "cancelled", listener: () => void): unknown;
+}) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const deadline = Number(call.getDeadline());
+  const expired = () => call.cancelled || Date.now() >= Number(call.getDeadline());
+  call.on("cancelled", cancel);
+  const remaining = deadline - Date.now();
+  const timer = remaining > 0 && remaining <= 2_147_483_647
+    ? setTimeout(cancel, remaining)
+    : undefined;
+  if (expired()) cancel();
+
+  return {
+    signal: controller.signal,
+    stopped: () => controller.signal.aborted || expired(),
+    close: () => {
+      cancel();
+      clearTimeout(timer);
+      call.off("cancelled", cancel);
+    },
+  };
+}
+
 // Unary handler
 async function getProjectScore(
   call: grpc.ServerUnaryCall<any, any>,
   callback: grpc.sendUnaryData<any>,
 ) {
+  const lifetime = callLifetime(call);
   try {
+    if (lifetime.stopped()) return;
     const auth = authenticateGrpc(call.metadata);
-    if (!auth.success) {
-      return callback(grpcAuthError(auth));
-    }
+    if (!auth.success) return callback(grpcAuthError(auth));
 
     const { project_id } = call.request;
-    const total = await getTotalProjects();
+    const total = await getTotalProjects(lifetime.signal);
+    if (lifetime.stopped()) return;
     if (project_id < 1 || project_id > total) {
       return callback({
         code: grpc.status.NOT_FOUND,
@@ -120,13 +149,13 @@ async function getProjectScore(
     }
 
     const data = getProjectDetails(project_id);
-    callback(null, data);
+    if (!lifetime.stopped()) callback(null, data);
   } catch (error: unknown) {
+    if (lifetime.stopped()) return;
     logger.error("[gRPC] GetProjectScore failed", logger.formatError(error));
-    callback({
-      code: grpc.status.INTERNAL,
-      details: "Internal server error",
-    });
+    callback({ code: grpc.status.INTERNAL, details: "Internal server error" });
+  } finally {
+    lifetime.close();
   }
 }
 
@@ -282,46 +311,75 @@ function chatProjectScores(call: grpc.ServerDuplexStream<any, any>) {
     return;
   }
 
-  call.on("error", (err) => {
-    logger.error("[gRPC Chat] stream error", {
-      stream_type: "chatProjectScores",
-      error_code: (err as grpc.ServiceError).code,
-      ...logger.formatError(err),
-    });
-  });
+  const lifetime = callLifetime(call);
+  let processing = false;
+  let draining = false;
+  let inputEnded = false;
 
-  call.on("data", async (request) => {
-    const { project_id } = request;
+  const cleanup = () => {
+    lifetime.close();
+    call.off("data", onData);
+    call.off("end", onEnd);
+    call.off("drain", onDrain);
+    call.off("cancelled", cleanup);
+    call.off("close", cleanup);
+  };
+
+  const advance = () => {
+    if (lifetime.stopped() || processing || draining) return;
+    if (inputEnded) {
+      cleanup();
+      call.end();
+    } else {
+      call.resume();
+    }
+  };
+
+  const onDrain = () => {
+    draining = false;
+    advance();
+  };
+
+  const onEnd = () => {
+    inputEnded = true;
+    advance();
+  };
+
+  // Process a single request through lookup and write before reading the next.
+  const onData = async ({ project_id }: { project_id: number }) => {
+    call.pause();
+    if (lifetime.stopped()) return;
+    processing = true;
     try {
-      const total = await getTotalProjects();
-      if (project_id < 1 || project_id > total) {
-        call.write({
-          project_id,
-          timestamp: Date.now(),
-          credit_quality: 0,
-          green_impact: 0,
-        });
-        return;
-      }
-
-      const details = getProjectDetails(project_id);
-      call.write(details);
+      const total = await getTotalProjects(lifetime.signal);
+      if (lifetime.stopped()) return;
+      const response = project_id < 1 || project_id > total
+        ? { project_id, timestamp: Date.now(), credit_quality: 0, green_impact: 0 }
+        : getProjectDetails(project_id);
+      draining = !call.write(response);
     } catch (error: unknown) {
+      if (lifetime.stopped()) return;
       logger.error("[gRPC Chat] data processing error", {
         stream_type: "chatProjectScores",
         project_id,
         ...logger.formatError(error),
       });
-      const err = new Error("Internal server error") as grpc.ServiceError;
-      err.code = grpc.status.INTERNAL;
-      err.details = "Internal server error";
-      call.emit("error", err);
+      call.emit("error", Object.assign(new Error("Internal server error"), {
+        code: grpc.status.INTERNAL,
+        details: "Internal server error",
+      }));
+    } finally {
+      processing = false;
+      advance();
     }
-  });
+  };
 
-  call.on("end", () => {
-    call.end();
-  });
+  call.on("error", cleanup);
+  call.on("cancelled", cleanup);
+  call.on("close", cleanup);
+  call.on("end", onEnd);
+  call.on("drain", onDrain);
+  call.on("data", onData);
 }
 
 /**

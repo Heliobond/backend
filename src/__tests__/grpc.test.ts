@@ -35,6 +35,7 @@ describe("gRPC Service Integration", () => {
   let client: any;
   let consumerKey: string;
   let streamHandler: (call: unknown) => void;
+  let unaryHandler: (call: unknown, callback: jest.Mock) => Promise<void>;
   const PORT = 50055;
 
   beforeAll(async () => {
@@ -42,6 +43,7 @@ describe("gRPC Service Integration", () => {
     const addService = jest.spyOn(grpc.Server.prototype, "addService");
     server = startGrpcServer(PORT);
     streamHandler = addService.mock.calls[0][1].StreamProjectScores as typeof streamHandler;
+    unaryHandler = addService.mock.calls[0][1].GetProjectScore as unknown as typeof unaryHandler;
     addService.mockRestore();
 
     client = new heliobondProto.HeliobondService(
@@ -413,6 +415,71 @@ describe("gRPC Service Integration", () => {
       expect(response).toBeUndefined();
       done();
     });
+  });
+
+  it.each(["cancelled", "deadline"])("stops unary work when the lookup ends after %s", async (reason) => {
+    const metadata = new grpc.Metadata();
+    metadata.add("x-api-key", consumerKey);
+    let deadline = Infinity;
+    const call = Object.assign(new EventEmitter(), {
+      metadata,
+      request: { project_id: 1 },
+      cancelled: false,
+      getDeadline: () => deadline,
+    });
+    let finish!: (count: number) => void;
+    const lookup = new Promise<number>((resolve) => { finish = resolve; });
+    (registry.getTotalProjects as jest.Mock).mockReturnValueOnce(lookup);
+    const callback = jest.fn();
+    const pending = unaryHandler(call, callback);
+    const [signal] = (registry.getTotalProjects as jest.Mock).mock.calls[0];
+    expect(signal.aborted).toBe(false);
+
+    if (reason === "cancelled") {
+      call.cancelled = true;
+      call.emit("cancelled");
+      expect(signal.aborted).toBe(true);
+    } else {
+      deadline = Date.now() - 1;
+
+    }
+    finish(2);
+    await pending;
+
+    expect(scoring.computeScores).not.toHaveBeenCalled();
+    expect(callback).not.toHaveBeenCalled();
+    expect(call.listenerCount("cancelled")).toBe(0);
+  });
+
+  it("serializes a burst of chat requests and drains them in order after client half-close", async () => {
+    const meta = new grpc.Metadata();
+    meta.add("x-api-key", consumerKey);
+    let release!: (count: number) => void;
+    let indicateStarted!: () => void;
+    const started = new Promise<void>((resolve) => { indicateStarted = resolve; });
+    (registry.getTotalProjects as jest.Mock).mockImplementationOnce(() => {
+      indicateStarted();
+      return new Promise<number>((resolve) => { release = resolve; });
+    });
+
+    const stream = client.ChatProjectScores(meta);
+    const responses: number[] = [];
+    stream.on("data", (row: { project_id: number }) => responses.push(row.project_id));
+    const ended = once(stream, "end");
+    for (const project_id of [1, 2, 1, 2]) stream.write({ project_id });
+    stream.end();
+
+    try {
+      await started;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(registry.getTotalProjects).toHaveBeenCalledTimes(1);
+      release(2);
+      await ended;
+      expect(registry.getTotalProjects).toHaveBeenCalledTimes(4);
+      expect(responses).toEqual([1, 2, 1, 2]);
+    } finally {
+      stream.cancel();
+    }
   });
 
   it("should handle bidirectional chat project scores", (done) => {

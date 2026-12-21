@@ -1900,3 +1900,9 @@ For full client examples and documentation, see [`docs/CREATOR_ONBOARDING.md`](d
 ### Indexed activity amounts
 
 In investor activity and pending withdrawals, `usdc` and `shares` are decimal strings. Clients upgrading from numeric responses should accept both representations during rollout and keep the strings exact for display and arithmetic.
+
+### Vault indexer source changes
+
+Persisted vault activity is scoped to the configured Stellar network and investment vault contract. Apply database migrations before deploying. Existing unscoped events and the old cursor are retained for recovery, but excluded from active results because their source cannot be verified. The indexer backfills each source from its configured start ledger using available RPC history. Clients should restart pagination after a source change or upgrade.
+
+Bidirectional gRPC score requests are processed one at a time per stream, with responses in request order. The server pauses intake while a lookup is running or the response stream is backpressured.
