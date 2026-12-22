@@ -30,6 +30,20 @@ export const legacyApiRequestsTotal = new client.Counter({
 });
 
 // ── Stellar RPC metrics ─────────────────────────────────────────────────────
+export const STELLAR_RPC_OPERATIONS = [
+  "getAccount",
+  "getEvents",
+  "getLatestLedger",
+  "getLedgerEntries",
+  "getTransaction",
+  "prepareTransaction",
+  "sendTransaction",
+  "signAndSubmit",
+  "simulateTransaction",
+] as const;
+
+export type StellarRpcOperation = (typeof STELLAR_RPC_OPERATIONS)[number];
+
 export const stellarRpcDuration = new client.Histogram({
   name: "stellar_rpc_call_duration_seconds",
   help: "Duration of Stellar RPC calls in seconds",
@@ -44,6 +58,28 @@ export const stellarRpcTotal = new client.Counter({
   labelNames: ["operation", "result"] as const,
   registers: [register],
 });
+
+/**
+ * Observe latency and outcome for a bounded Stellar RPC method name.
+ * Restricting `operation` to `StellarRpcOperation` prevents unbounded label
+ * cardinality in Prometheus.
+ */
+export async function observeStellarRpcCall<T>(
+  operation: StellarRpcOperation,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const end = stellarRpcDuration.startTimer({ operation });
+  try {
+    const result = await fn();
+    end();
+    stellarRpcTotal.inc({ operation, result: "success" });
+    return result;
+  } catch (err) {
+    end();
+    stellarRpcTotal.inc({ operation, result: "failure" });
+    throw err;
+  }
+}
 
 // ── Cron job metrics ────────────────────────────────────────────────────────
 export const cronJobDuration = new client.Histogram({

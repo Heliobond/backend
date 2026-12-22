@@ -1,5 +1,6 @@
 import { rpc } from "@stellar/stellar-sdk";
 import crypto from "crypto";
+import { observeStellarRpcCall } from "./prometheus";
 
 export interface PoolConfig {
   rpcUrl: string;
@@ -153,7 +154,7 @@ export class RpcConnectionPool {
       await Promise.allSettled(
         idle.map(async (conn) => {
           try {
-            await conn.client.getLatestLedger();
+            await observeStellarRpcCall("getLatestLedger", () => conn.client.getLatestLedger());
             conn.healthy = true;
           } catch {
             conn.healthy = false;

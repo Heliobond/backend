@@ -1,5 +1,6 @@
 import { Contract, rpc, scValToNative, StrKey, xdr } from "@stellar/stellar-sdk";
 import { withRpcConnection } from "./stellar";
+import { observeStellarRpcCall } from "./prometheus";
 import { logger } from "./logger";
 import { pool } from "./db";
 import { config } from "../config";
@@ -549,7 +550,9 @@ export class EventIndexer {
         const startLedger = this.store.cursor
           ? this.store.cursor + 1
           : Math.max(config.VAULT_EVENT_INDEXER_START_LEDGER, 1);
-        const ledger = await client.getLatestLedger();
+        const ledger = await observeStellarRpcCall("getLatestLedger", () =>
+          client.getLatestLedger(),
+        );
         const endLedger = ledger.sequence;
 
         if (endLedger < startLedger) return;
@@ -568,8 +571,8 @@ export class EventIndexer {
         const limit = 200;
         let cursor: string | undefined;
         while (true) {
-          const page: rpc.Api.GetEventsResponse = await client.getEvents(
-            cursor ? { cursor, filters, limit } : { startLedger, filters, limit },
+          const page: rpc.Api.GetEventsResponse = await observeStellarRpcCall("getEvents", () =>
+            client.getEvents(cursor ? { cursor, filters, limit } : { startLedger, filters, limit }),
           );
           const rawEvents: unknown[] = Array.isArray(page?.events) ? page.events : [];
 
@@ -633,7 +636,7 @@ export class EventIndexer {
     fromVault = true,
   ): Promise<void> {
     try {
-      const tx = await client.getTransaction(txHash);
+      const tx = await observeStellarRpcCall("getTransaction", () => client.getTransaction(txHash));
       if (!tx || tx.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
         throw new Error("Indexed transaction is unavailable");
       }
