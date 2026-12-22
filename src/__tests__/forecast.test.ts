@@ -384,3 +384,77 @@ describe("forecast API routes", () => {
     expect(res.text).toContain("forecast_value");
   });
 });
+
+describe("short historical input fallbacks (#1206)", () => {
+  const fixedNow = 1_700_000_000_000;
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.setSystemTime(fixedNow);
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("returns empty forecasts for an empty series (historyHours = 0) across all methods", () => {
+    for (const method of getValidMethods()) {
+      const result = forecastProject(1, "power_output_kw", 6, method as any, 0);
+      expect(result.method).toBe(method);
+      expect(result.horizon).toBe(6);
+      expect(result.forecasts).toEqual([]);
+    }
+
+    const weather = forecastWeatherAdjusted(1, 6, 0);
+    expect(weather.method).toBe("weather_adjusted");
+    expect(weather.horizon).toBe(6);
+    expect(weather.forecasts).toEqual([]);
+  });
+
+  it("repeats the single observation when historyHours = 1 across all methods", () => {
+    const horizon = 5;
+    const singlePoint = generateHistory(1, "power_output_kw", 1)[0].value;
+
+    for (const method of getValidMethods()) {
+      const result = forecastProject(1, "power_output_kw", horizon, method as any, 1);
+      expect(result.forecasts).toHaveLength(horizon);
+      for (const fp of result.forecasts) {
+        expect(Number.isFinite(fp.value)).toBe(true);
+        expect(fp.value).toBe(singlePoint);
+      }
+    }
+  });
+
+  it("falls back to naive when moving_average receives window - 1 (3) points", () => {
+    const expected = forecastProject(1, "power_output_kw", 6, "naive", 3);
+    const actual = forecastProject(1, "power_output_kw", 6, "moving_average", 3);
+    expect(actual.forecasts).toEqual(expected.forecasts);
+  });
+
+  it("falls back to naive when linear_trend receives minimum - 1 (1) point", () => {
+    const expected = forecastProject(1, "power_output_kw", 6, "naive", 1);
+    const actual = forecastProject(1, "power_output_kw", 6, "linear_trend", 1);
+    expect(actual.forecasts).toEqual(expected.forecasts);
+  });
+
+  it("falls back to naive when seasonal_naive receives seasonLength - 1 (23) points", () => {
+    const expected = forecastProject(1, "power_output_kw", 6, "naive", 23);
+    const actual = forecastProject(1, "power_output_kw", 6, "seasonal_naive", 23);
+    expect(actual.forecasts).toEqual(expected.forecasts);
+  });
+
+  it("falls back to linear_trend when seasonal_decomposition receives 2*seasonLength - 1 (47) points", () => {
+    const expected = forecastProject(1, "power_output_kw", 6, "linear_trend", 47);
+    const actual = forecastProject(1, "power_output_kw", 6, "seasonal_decomposition", 47);
+    expect(actual.forecasts).toEqual(expected.forecasts);
+  });
+
+  it("returns finite non-negative points for forecastWeatherAdjusted with historyHours = 1", () => {
+    const result = forecastWeatherAdjusted(1, 6, 1);
+    expect(result.forecasts).toHaveLength(6);
+    for (const fp of result.forecasts) {
+      expect(Number.isFinite(fp.value)).toBe(true);
+      expect(fp.value).toBeGreaterThanOrEqual(0);
+    }
+  });
+});
