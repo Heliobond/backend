@@ -1,5 +1,7 @@
 import { spawn, spawnSync } from "child_process";
 import { createServer } from "http";
+import { createServer as createTcpServer } from "net";
+import { once } from "events";
 import path from "path";
 
 const repoRoot = path.resolve(__dirname, "../..");
@@ -45,6 +47,56 @@ describe("process exit codes", () => {
       });
     } finally {
       firstServer.close();
+    }
+  }, 45_000);
+
+  it("closes the HTTP listener before exiting when gRPC cannot bind", async () => {
+    const occupiedPort = createTcpServer();
+    try {
+      occupiedPort.listen(0, "0.0.0.0");
+      await once(occupiedPort, "listening");
+      const address = occupiedPort.address();
+      if (!address || typeof address === "string") throw new Error("Expected a TCP port");
+
+      const result = await spawnAsyncWithEnv(
+        {
+          ADMIN_SECRET_KEY: "x",
+          PROJECT_REGISTRY_CONTRACT_ID: "x",
+          GRPC_PORT: String(address.port),
+          PORT: "0",
+        },
+        [
+          "-e",
+          `
+            const { writeSync } = require("node:fs");
+            const { Server } = require("node:http");
+            const listen = Server.prototype.listen;
+            Server.prototype.listen = function (...args) {
+              this.once("listening", () => writeSync(1, "test: HTTP listener open\\n"));
+              this.once("close", () => {
+                if (!this.listening && this.address() === null) {
+                  writeSync(1, "test: HTTP listener closed\\n");
+                }
+              });
+              return listen.apply(this, args);
+            };
+            require("./src/index");
+          `,
+        ],
+      );
+
+      expect({ status: result.status, output: result.stderr + result.stdout }).toMatchObject({
+        status: 1,
+        output: expect.stringContaining("gRPC server bind failed"),
+      });
+      // The close event must be observable in the child before process exit.
+      // A parent-side port probe would also pass if process exit closed it.
+      expect(result.stdout.match(/^test: HTTP listener .+$/gm)).toEqual([
+        "test: HTTP listener open",
+        "test: HTTP listener closed",
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => occupiedPort.close(() => resolve()));
     }
   }, 45_000);
 
