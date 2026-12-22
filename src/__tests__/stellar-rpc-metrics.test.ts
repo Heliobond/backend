@@ -6,6 +6,7 @@ import {
 } from "../lib/prometheus";
 import { indexer } from "../lib/indexer";
 import { signAndSubmit } from "../lib/stellar";
+import { config } from "../config";
 import { Keypair, rpc } from "@stellar/stellar-sdk";
 
 const mockClient = {
@@ -122,6 +123,41 @@ describe("Per-method Stellar RPC latency metrics (#1229)", () => {
       expect(await getCounterValue("signAndSubmit", "success")).toBe(1);
     } finally {
       fromXdrSpy.mockRestore();
+    }
+  });
+
+  it("records a failed send attempt and a successful retry separately", async () => {
+    const stellarSdk = await import("@stellar/stellar-sdk");
+    const fromXdr = jest.spyOn(stellarSdk.TransactionBuilder, "fromXDR").mockReturnValue({
+      sign: jest.fn(),
+      sequence: "1",
+    } as never);
+    const retryDelay = jest.replaceProperty(config, "RPC_RETRY_BASE_MS", 1);
+    const pollInterval = jest.replaceProperty(config, "POLL_INTERVAL_MS", 1);
+    try {
+      const sendTransaction = jest
+        .fn()
+        .mockRejectedValueOnce(new Error("RPC timeout"))
+        .mockResolvedValueOnce({ status: "PENDING", hash: "retried-tx" });
+      const client = {
+        getLedgerEntries: jest.fn().mockResolvedValue({ entries: [] }),
+        sendTransaction,
+        getTransaction: jest
+          .fn()
+          .mockResolvedValue({ status: rpc.Api.GetTransactionStatus.SUCCESS }),
+      };
+
+      await expect(
+        signAndSubmit(client as unknown as rpc.Server, "AAAA", Keypair.random()),
+      ).resolves.toBe("retried-tx");
+      expect(sendTransaction).toHaveBeenCalledTimes(2);
+      expect(await getHistogramCount("sendTransaction")).toBe(2);
+      expect(await getCounterValue("sendTransaction", "failure")).toBe(1);
+      expect(await getCounterValue("sendTransaction", "success")).toBe(1);
+    } finally {
+      fromXdr.mockRestore();
+      retryDelay.restore();
+      pollInterval.restore();
     }
   });
 

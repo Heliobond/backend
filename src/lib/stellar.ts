@@ -218,8 +218,9 @@ async function _attemptSubmit(
   // Start latency timer
   const submitStartTime = Date.now();
 
-  const result = await observeStellarRpcCall("sendTransaction", () =>
-    withRpcRetry(() => client.sendTransaction(tx), "stellar:sendTransaction"),
+  const result = await withRpcRetry(
+    () => observeStellarRpcCall("sendTransaction", () => client.sendTransaction(tx)),
+    "stellar:sendTransaction",
   );
 
   if (result.status === "ERROR") {
@@ -239,8 +240,9 @@ async function _attemptSubmit(
         timer = setTimeout(r, pollIntervalMs);
       });
       timer = undefined;
-      getResult = await observeStellarRpcCall("getTransaction", () =>
-        withRpcRetry(() => client.getTransaction(result.hash), "stellar:getTransaction"),
+      getResult = await withRpcRetry(
+        () => observeStellarRpcCall("getTransaction", () => client.getTransaction(result.hash)),
+        "stellar:getTransaction",
       );
       if (++pollAttempts > config.POLL_MAX_ATTEMPTS)
         throw new Error("Transaction confirmation timeout");

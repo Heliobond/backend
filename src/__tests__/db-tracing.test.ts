@@ -1,5 +1,6 @@
 import { spawn } from "child_process";
 import net from "net";
+import { once } from "events";
 import path from "path";
 
 const repoRoot = path.resolve(__dirname, "../..");
@@ -9,9 +10,12 @@ const repoRoot = path.resolve(__dirname, "../..");
  * and responds to Simple (`Q`) and Extended (`S`) queries without requiring an
  * external PostgreSQL instance in CI.
  */
-function startFakePostgresServer(): Promise<{ server: net.Server; port: number }> {
+function startFakePostgresServer(): Promise<{ port: number; close: () => Promise<void> }> {
   return new Promise((resolve, reject) => {
+    const sockets = new Set<net.Socket>();
     const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
       let buf = Buffer.alloc(0);
       let started = false;
 
@@ -86,7 +90,14 @@ function startFakePostgresServer(): Promise<{ server: net.Server; port: number }
         reject(new Error("Expected TCP address for fake Postgres server"));
         return;
       }
-      resolve({ server, port: addr.port });
+      resolve({
+        port: addr.port,
+        close: () =>
+          new Promise<void>((done, fail) => {
+            server.close((err) => (err ? fail(err) : done()));
+            for (const socket of sockets) socket.destroy();
+          }),
+      });
     });
   });
 }
@@ -94,12 +105,20 @@ function startFakePostgresServer(): Promise<{ server: net.Server; port: number }
 function runInNode(
   env: Record<string, string>,
   script: string,
-): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  timeout = 30_000,
+): Promise<{
+  status: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+}> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["-r", "ts-node/register/transpile-only", "-e", script], {
       cwd: repoRoot,
       env: { ...process.env, ...env },
       stdio: ["ignore", "pipe", "pipe"],
+      timeout,
+      killSignal: "SIGKILL",
     });
 
     let stdout = "";
@@ -111,22 +130,42 @@ function runInNode(
       stderr += String(d);
     });
     child.on("error", reject);
-    child.on("close", (status) => resolve({ status, stdout, stderr }));
+    child.on("close", (status, signal) => resolve({ status, signal, stdout, stderr }));
   });
 }
 
 describe("OpenTelemetry PostgreSQL query tracing (#1231)", () => {
-  let fakePg: { server: net.Server; port: number } | null = null;
+  let fakePg: Awaited<ReturnType<typeof startFakePostgresServer>>;
 
   beforeEach(async () => {
     fakePg = await startFakePostgresServer();
   });
 
   afterEach(async () => {
-    if (fakePg) {
-      await new Promise<void>((resolve) => fakePg!.server.close(() => resolve()));
-      fakePg = null;
+    await fakePg.close();
+  });
+
+  it("kills a child that does not exit before the deadline", async () => {
+    const result = await runInNode({}, "setInterval(() => {}, 1000);", 500);
+    expect(result).toMatchObject({ status: null, signal: "SIGKILL" });
+  });
+
+  it("closes the fake server even with an idle client still connected", async () => {
+    // Use a separate server so the suite teardown still owns its normal fixture.
+    const server = await startFakePostgresServer();
+    const client = net.createConnection({ host: "127.0.0.1", port: server.port });
+    let socketError: NodeJS.ErrnoException | undefined;
+    client.on("error", (err) => {
+      socketError = err;
+    });
+    const closed = new Promise<void>((resolve) => client.once("close", () => resolve()));
+    try {
+      await once(client, "connect");
+    } finally {
+      await server.close();
     }
+    await closed;
+    expect(socketError?.code ?? "ECONNRESET").toBe("ECONNRESET");
   });
 
   it("emits PostgreSQL spans for a real db pool query and excludes parameters and credentials", async () => {
@@ -171,7 +210,7 @@ describe("OpenTelemetry PostgreSQL query tracing (#1231)", () => {
       {
         APM_PROVIDER: "opentelemetry",
         DB_HOST: "127.0.0.1",
-        DB_PORT: String(fakePg!.port),
+        DB_PORT: String(fakePg.port),
         DB_NAME: "heliobond_trace_test",
         DB_USER: "trace_user",
         DB_PASSWORD: secretPassword,

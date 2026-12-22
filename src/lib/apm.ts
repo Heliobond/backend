@@ -1,3 +1,4 @@
+import type { SpanExporter } from "@opentelemetry/sdk-trace-base";
 import { logger } from "./logger";
 
 type ApmProvider = "datadog" | "newrelic" | "opentelemetry" | "none";
@@ -109,7 +110,7 @@ async function initOpenTelemetry(options?: InitApmOptions): Promise<void> {
     });
 
     const hasCustomPipeline = Boolean(options?.spanProcessors || options?.traceExporter);
-    const exporters: unknown[] = [];
+    const exporters: SpanExporter[] = [];
     let enableOtlp = false;
     let enableZipkin = false;
 
@@ -166,19 +167,14 @@ async function initOpenTelemetry(options?: InitApmOptions): Promise<void> {
       sdkConfig.spanProcessors = options.spanProcessors;
     } else if (options?.traceExporter) {
       sdkConfig.traceExporter = options.traceExporter;
+    } else if (exporters.length > 1) {
+      const { BatchSpanProcessor } = await import("@opentelemetry/sdk-trace-base");
+      sdkConfig.spanProcessors = exporters.map((exporter) => new BatchSpanProcessor(exporter));
     } else {
-      sdkConfig.traceExporter = exporters.length === 1 ? exporters[0] : undefined;
+      sdkConfig.traceExporter = exporters[0];
     }
 
     const sdk = new NodeSDK(sdkConfig as ConstructorParameters<typeof NodeSDK>[0]);
-
-    // Multiple exporters: add via SpanProcessors
-    if (!hasCustomPipeline && exporters.length > 1) {
-      const { SimpleSpanProcessor } = await import("@opentelemetry/sdk-trace-base");
-      for (const exporter of exporters) {
-        (sdk as any).addSpanProcessor(new SimpleSpanProcessor(exporter as any));
-      }
-    }
 
     await sdk.start();
     activeOtelSdk = sdk;

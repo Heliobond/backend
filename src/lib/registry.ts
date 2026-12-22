@@ -88,8 +88,9 @@ export async function updateImpactScore(
   const execute = async () => {
     return withRpcConnection(async (client) => {
       const keypair = getAdminKeypair();
-      const account = await observeStellarRpcCall("getAccount", () =>
-        withRpcRetry(() => client.getAccount(keypair.publicKey()), "stellar:getAccount"),
+      const account = await withRpcRetry(
+        () => observeStellarRpcCall("getAccount", () => client.getAccount(keypair.publicKey())),
+        "stellar:getAccount",
       );
 
       // Record signer balance for SLO monitoring
@@ -133,8 +134,9 @@ export async function updateImpactScore(
         .setTimeout(config.TX_TIMEOUT_SECONDS)
         .build();
 
-      const prepared = await observeStellarRpcCall("prepareTransaction", () =>
-        withRpcRetry(() => client.prepareTransaction(tx), "stellar:prepareTransaction"),
+      const prepared = await withRpcRetry(
+        () => observeStellarRpcCall("prepareTransaction", () => client.prepareTransaction(tx)),
+        "stellar:prepareTransaction",
       );
       const hash = await signAndSubmit(client, prepared.toXDR(), keypair);
 
