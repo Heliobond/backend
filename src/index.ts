@@ -85,7 +85,11 @@ import { compressionMiddleware, getCompressionMetrics } from "./middleware/compr
 import { handleListenError } from "./lib/listen-errors";
 import { initBenchmarkSamples } from "./lib/benchmarking";
 import { createBenchmarkSampleInitializer } from "./lib/benchmarkStartup";
-import { createCronRunTracker, createShutdownSteps, runShutdownSequence } from "./lib/shutdown";
+import {
+  createCronRunTracker,
+  createShutdownSteps,
+  runShutdownWithDeadline,
+} from "./lib/shutdown";
 import { getImpactCertificatePublicKey } from "./lib/impactCertificate";
 import telemetryRouter, { telemetryJsonParser } from "./routes/telemetry";
 import { TELEMETRY_PATHS } from "./lib/telemetry";
@@ -758,7 +762,6 @@ function bootstrap(): void {
 
     const shutdownTimeoutMs = config.SHUTDOWN_TIMEOUT_MS;
     const shutdownDeadlineMs = shutdownTimeoutMs * 3;
-    let shutdownStep = "initializing";
     logger.info(
       `[${signal}] graceful shutdown initiated (step timeout: ${shutdownTimeoutMs}ms, total timeout: ${shutdownDeadlineMs}ms)`,
     );
@@ -836,27 +839,8 @@ function bootstrap(): void {
       },
     });
 
-    const shutdownPromise = runShutdownSequence(
-      steps.map((step) => ({
-        ...step,
-        run: () => {
-          shutdownStep = step.name;
-          return step.run();
-        },
-      })),
-    );
-
-    // Apply overall shutdown timeout — force exit if graceful cleanup takes too long
-    const timeoutPromise = new Promise<void>((_, reject) => {
-      setTimeout(() => {
-        reject(
-          new Error(`Shutdown timed out after ${shutdownDeadlineMs}ms during ${shutdownStep}`),
-        );
-      }, shutdownDeadlineMs);
-    });
-
     try {
-      await Promise.race([shutdownPromise, timeoutPromise]);
+      await runShutdownWithDeadline(steps, shutdownDeadlineMs);
     } catch (err) {
       logger.error("[shutdown] forced exit", {
         error: err instanceof Error ? err.message : String(err),

@@ -61,6 +61,47 @@ export async function runShutdownSequence(steps: ShutdownStep[]): Promise<void> 
   }
 }
 
+/**
+ * Run shutdown steps sequentially with an overall deadline.
+ *
+ * Races the sequence against a single `setTimeout`. If a step hangs past
+ * `deadlineMs`, the returned promise rejects with the timeout duration and the
+ * name of the step that was active when the deadline fired. The timer is
+ * always cleared in `finally` so normal completion or early step rejection
+ * does not leave a dangling timer handle.
+ */
+export async function runShutdownWithDeadline(
+  steps: ShutdownStep[],
+  deadlineMs: number,
+): Promise<void> {
+  let currentStep = "initializing";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const sequencePromise = runShutdownSequence(
+    steps.map((step) => ({
+      ...step,
+      run: () => {
+        currentStep = step.name;
+        return step.run();
+      },
+    })),
+  );
+
+  const timeoutPromise = new Promise<void>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Shutdown timed out after ${deadlineMs}ms during ${currentStep}`));
+    }, deadlineMs);
+  });
+
+  try {
+    await Promise.race([sequencePromise, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export interface CronRunTracker {
   /** Wrap a cron handler so its returned promise is tracked while it runs. */
   wrap: (fn: () => void | Promise<void>) => () => Promise<void>;

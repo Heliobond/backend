@@ -100,6 +100,37 @@ describe("process exit codes", () => {
     }
   }, 45_000);
 
+  it("logs the stalled HTTP drain and exits when graceful shutdown exceeds its deadline", async () => {
+    const result = await spawnAsyncWithEnv(
+      {
+        ADMIN_SECRET_KEY: "x",
+        PROJECT_REGISTRY_CONTRACT_ID: "x",
+        APM_PROVIDER: "none",
+        GRPC_PORT: "0",
+        PORT: "0",
+        SHUTDOWN_TIMEOUT_MS: "500",
+      },
+      [
+        "-e",
+        `
+          const { Server } = require("node:http");
+          const listen = Server.prototype.listen;
+          Server.prototype.listen = function (...args) {
+            this.close = () => this;
+            this.once("listening", () => setImmediate(() => process.kill(process.pid, "SIGTERM")));
+            return listen.apply(this, args);
+          };
+          require("./src/index");
+        `,
+      ],
+    );
+
+    expect(result.status).toBe(1);
+    const output = result.stderr + result.stdout;
+    expect(output).toContain("[shutdown] forced exit");
+    expect(output).toContain("Shutdown timed out after 1500ms during drain HTTP server");
+  }, 45_000);
+
   it("exits with code 0 for graceful shutdown", () => {
     const result = spawnSyncWithEnv(
       {

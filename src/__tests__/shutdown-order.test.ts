@@ -2,6 +2,7 @@ import {
   createCronRunTracker,
   createShutdownSteps,
   runShutdownSequence,
+  runShutdownWithDeadline,
   ShutdownDependencies,
   ShutdownStep,
 } from "../lib/shutdown";
@@ -163,5 +164,58 @@ describe("cron run tracking (#693)", () => {
     const tracker = createCronRunTracker();
     await expect(tracker.drain()).resolves.toBeUndefined();
     expect(tracker.pending()).toBe(0);
+  });
+});
+
+describe("graceful shutdown deadline race (#1185)", () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  it("rejects with the hanging step name and timeout when a step never resolves", async () => {
+    const { deps } = makeDeps({
+      closeHttpServer: jest.fn(() => new Promise<void>(() => {})),
+    });
+
+    const shutdown = runShutdownWithDeadline(createShutdownSteps(deps), 5000);
+    const assertion = expect(shutdown).rejects.toThrow(
+      "Shutdown timed out after 5000ms during drain HTTP server",
+    );
+
+    await jest.advanceTimersByTimeAsync(5000);
+    await assertion;
+    expect(deps.exit).not.toHaveBeenCalled();
+  });
+
+  it("clears the deadline timer after normal completion", async () => {
+    const clearTimeoutSpy = jest.spyOn(globalThis, "clearTimeout");
+    const { deps } = makeDeps();
+
+    await runShutdownWithDeadline(createShutdownSteps(deps), 10000);
+
+    expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+    expect(deps.exit).toHaveBeenCalledWith(0);
+  });
+
+  it("clears the deadline timer and preserves the original error on early step failure", async () => {
+    const clearTimeoutSpy = jest.spyOn(globalThis, "clearTimeout");
+    const { deps } = makeDeps({
+      drainGrpc: jest.fn(async () => {
+        throw new Error("grpc boom");
+      }),
+    });
+
+    await expect(runShutdownWithDeadline(createShutdownSteps(deps), 10000)).rejects.toThrow(
+      "grpc boom",
+    );
+    expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+    expect(deps.exit).not.toHaveBeenCalled();
   });
 });
