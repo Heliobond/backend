@@ -1,13 +1,27 @@
+import type { SpanExporter } from "@opentelemetry/sdk-trace-base";
 import { logger } from "./logger";
 
 type ApmProvider = "datadog" | "newrelic" | "opentelemetry" | "none";
+
+export interface InitApmOptions {
+  /** Custom OpenTelemetry trace exporter (primarily for tests). */
+  traceExporter?: unknown;
+  /** Custom OpenTelemetry span processors (primarily for tests). */
+  spanProcessors?: unknown[];
+  /** Disable registering process SIGTERM/SIGINT handlers (useful in tests). */
+  registerSignalHandlers?: boolean;
+  /** Disable OpenTelemetry resource auto-detection (useful in tests). */
+  autoDetectResources?: boolean;
+}
+
+let activeOtelSdk: { shutdown: () => Promise<void> } | null = null;
 
 function getApmProvider(): ApmProvider {
   const provider = (process.env.APM_PROVIDER || "none").toLowerCase() as ApmProvider;
   return ["datadog", "newrelic", "opentelemetry", "none"].includes(provider) ? provider : "none";
 }
 
-export async function initApm(): Promise<void> {
+export async function initApm(options?: InitApmOptions): Promise<void> {
   const provider = getApmProvider();
 
   switch (provider) {
@@ -18,13 +32,20 @@ export async function initApm(): Promise<void> {
       await initNewRelic();
       break;
     case "opentelemetry":
-      await initOpenTelemetry();
+      await initOpenTelemetry(options);
       break;
     case "none":
     default:
       logger.info("APM disabled (APM_PROVIDER=none)");
       break;
   }
+}
+
+export async function shutdownApm(): Promise<void> {
+  if (!activeOtelSdk) return;
+  const sdk = activeOtelSdk;
+  activeOtelSdk = null;
+  await sdk.shutdown();
 }
 
 async function initDatadog(): Promise<void> {
@@ -63,7 +84,7 @@ async function initNewRelic(): Promise<void> {
   }
 }
 
-async function initOpenTelemetry(): Promise<void> {
+async function initOpenTelemetry(options?: InitApmOptions): Promise<void> {
   try {
     const sdkModule = await import("@opentelemetry/sdk-node");
     const autoInstrModule = await import("@opentelemetry/auto-instrumentations-node");
@@ -88,75 +109,99 @@ async function initOpenTelemetry(): Promise<void> {
       "deployment.environment": process.env.NODE_ENV || "development",
     });
 
-    // Build exporters based on configuration
-    const exporters = [];
+    const hasCustomPipeline = Boolean(options?.spanProcessors || options?.traceExporter);
+    const exporters: SpanExporter[] = [];
+    let enableOtlp = false;
+    let enableZipkin = false;
 
-    // OTLP exporter (Jaeger/collector) — enabled by default
-    const enableOtlp = process.env.OTEL_EXPORTER_OTLP_ENABLED !== "false";
-    if (enableOtlp) {
-      exporters.push(
-        new OTLPTraceExporter({
-          url: `${otlpEndpoint}/v1/traces`,
-        }),
-      );
-      logger.info("OpenTelemetry OTLP exporter configured", { endpoint: otlpEndpoint });
+    if (!hasCustomPipeline) {
+      // OTLP exporter (Jaeger/collector) — enabled by default
+      enableOtlp = process.env.OTEL_EXPORTER_OTLP_ENABLED !== "false";
+      if (enableOtlp) {
+        exporters.push(
+          new OTLPTraceExporter({
+            url: `${otlpEndpoint}/v1/traces`,
+          }),
+        );
+        logger.info("OpenTelemetry OTLP exporter configured", { endpoint: otlpEndpoint });
+      }
+
+      // Zipkin exporter — opt-in via OTEL_ZIPKIN_ENABLED=true
+      enableZipkin = process.env.OTEL_ZIPKIN_ENABLED === "true";
+      if (enableZipkin) {
+        exporters.push(
+          new ZipkinExporter({
+            url: zipkinEndpoint,
+            serviceName,
+          }),
+        );
+        logger.info("OpenTelemetry Zipkin exporter configured", { endpoint: zipkinEndpoint });
+      }
+
+      if (exporters.length === 0) {
+        logger.warn("No OpenTelemetry exporters enabled — traces will be lost");
+      }
     }
 
-    // Zipkin exporter — opt-in via OTEL_ZIPKIN_ENABLED=true
-    const enableZipkin = process.env.OTEL_ZIPKIN_ENABLED === "true";
-    if (enableZipkin) {
-      exporters.push(
-        new ZipkinExporter({
-          url: zipkinEndpoint,
-          serviceName,
-        }),
-      );
-      logger.info("OpenTelemetry Zipkin exporter configured", { endpoint: zipkinEndpoint });
-    }
-
-    if (exporters.length === 0) {
-      logger.warn("No OpenTelemetry exporters enabled — traces will be lost");
-    }
-
-    const sdk = new NodeSDK({
+    const sdkConfig: Record<string, unknown> = {
       resource,
-      traceExporter: exporters.length === 1 ? exporters[0] : undefined,
       instrumentations: [
         getNodeAutoInstrumentations({
           "@opentelemetry/instrumentation-http": { enabled: true },
           "@opentelemetry/instrumentation-express": { enabled: true },
+          // Keep PostgreSQL query tracing enabled while explicitly excluding
+          // bound query parameters (`db.postgresql.values`) and credentials (#1231).
+          "@opentelemetry/instrumentation-pg": {
+            enabled: true,
+            enhancedDatabaseReporting: false,
+          },
         }),
       ],
-    });
-
-    // Multiple exporters: add via SpanProcessors
-    if (exporters.length > 1) {
-      const { SimpleSpanProcessor } = await import("@opentelemetry/sdk-trace-base");
-      for (const exporter of exporters) {
-        (sdk as any).addSpanProcessor(new SimpleSpanProcessor(exporter));
-      }
-    }
-
-    await sdk.start();
-    logger.info("OpenTelemetry tracing initialized", {
-      serviceName,
-      exporters: [enableOtlp ? "otlp" : null, enableZipkin ? "zipkin" : null].filter(Boolean),
-    });
-
-    // Graceful shutdown
-    const shutdown = async () => {
-      try {
-        await sdk.shutdown();
-        logger.info("OpenTelemetry tracing shut down");
-      } catch (err) {
-        logger.error("Failed to shut down OpenTelemetry", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
     };
 
-    process.on("SIGTERM", shutdown);
-    process.on("SIGINT", shutdown);
+    if (options?.autoDetectResources !== undefined) {
+      sdkConfig.autoDetectResources = options.autoDetectResources;
+    }
+
+    if (options?.spanProcessors) {
+      sdkConfig.spanProcessors = options.spanProcessors;
+    } else if (options?.traceExporter) {
+      sdkConfig.traceExporter = options.traceExporter;
+    } else if (exporters.length > 1) {
+      const { BatchSpanProcessor } = await import("@opentelemetry/sdk-trace-base");
+      sdkConfig.spanProcessors = exporters.map((exporter) => new BatchSpanProcessor(exporter));
+    } else {
+      sdkConfig.traceExporter = exporters[0];
+    }
+
+    const sdk = new NodeSDK(sdkConfig as ConstructorParameters<typeof NodeSDK>[0]);
+
+    await sdk.start();
+    activeOtelSdk = sdk;
+    logger.info("OpenTelemetry tracing initialized", {
+      serviceName,
+      exporters: hasCustomPipeline
+        ? ["custom"]
+        : [enableOtlp ? "otlp" : null, enableZipkin ? "zipkin" : null].filter(Boolean),
+    });
+
+    if (options?.registerSignalHandlers !== false) {
+      // Graceful shutdown
+      const shutdown = async () => {
+        try {
+          await sdk.shutdown();
+          if (activeOtelSdk === sdk) activeOtelSdk = null;
+          logger.info("OpenTelemetry tracing shut down");
+        } catch (err) {
+          logger.error("Failed to shut down OpenTelemetry", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      };
+
+      process.on("SIGTERM", shutdown);
+      process.on("SIGINT", shutdown);
+    }
   } catch (err) {
     logger.error("Failed to initialize OpenTelemetry APM", {
       error: err instanceof Error ? err.message : String(err),

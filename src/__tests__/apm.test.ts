@@ -4,7 +4,7 @@ import { logger } from "../lib/logger";
 import { NodeSDK } from "@opentelemetry/sdk-node";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
 import { ZipkinExporter } from "@opentelemetry/exporter-zipkin";
-import { SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { BatchSpanProcessor } from "@opentelemetry/sdk-trace-base";
 
 // dd-trace and newrelic are NOT installed in this project. When left unmocked,
 // the dynamic import() inside initApm naturally rejects, which is exactly the
@@ -25,14 +25,12 @@ const mockedLogger = logger as jest.Mocked<typeof logger>;
 
 const mockStart = jest.fn().mockResolvedValue(undefined);
 const mockShutdown = jest.fn().mockResolvedValue(undefined);
-const mockAddSpanProcessor = jest.fn();
 jest.mock(
   "@opentelemetry/sdk-node",
   () => ({
     NodeSDK: jest.fn().mockImplementation(() => ({
       start: mockStart,
       shutdown: mockShutdown,
-      addSpanProcessor: mockAddSpanProcessor,
     })),
   }),
   { virtual: true },
@@ -56,7 +54,7 @@ jest.mock(
   }),
   { virtual: true },
 );
-jest.mock("@opentelemetry/sdk-trace-base", () => ({ SimpleSpanProcessor: jest.fn() }), {
+jest.mock("@opentelemetry/sdk-trace-base", () => ({ BatchSpanProcessor: jest.fn() }), {
   virtual: true,
 });
 
@@ -266,8 +264,13 @@ describe("initApm", () => {
       expect(mockedLogger.info).toHaveBeenCalledWith("OpenTelemetry Zipkin exporter configured", {
         endpoint: "http://zipkin:9411",
       });
-      expect(SimpleSpanProcessor).toHaveBeenCalledTimes(2);
-      expect(mockAddSpanProcessor).toHaveBeenCalledTimes(2);
+      expect(BatchSpanProcessor).toHaveBeenCalledTimes(2);
+      expect(NodeSDKMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          spanProcessors: (BatchSpanProcessor as unknown as jest.Mock).mock.instances,
+        }),
+      );
+      expect(mockStart).toHaveBeenCalledTimes(1);
       expect(mockedLogger.info).toHaveBeenCalledWith("OpenTelemetry tracing initialized", {
         serviceName: "heliobond-backend",
         exporters: ["otlp", "zipkin"],
@@ -282,7 +285,7 @@ describe("initApm", () => {
 
       expect(ZipkinExporter).toHaveBeenCalled();
       // A single exporter is passed via traceExporter, so no span processor is added.
-      expect(SimpleSpanProcessor).not.toHaveBeenCalled();
+      expect(BatchSpanProcessor).not.toHaveBeenCalled();
       expect(mockedLogger.info).toHaveBeenCalledWith("OpenTelemetry tracing initialized", {
         serviceName: "heliobond-backend",
         exporters: ["zipkin"],

@@ -279,3 +279,79 @@ describe("EventIndexer event store eviction", () => {
     expect(events.map((e) => e.txHash)).toEqual(["tx-3", "tx-4"]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Cycle detection in findFirstMatchingValue through event parsing (#1227)
+// ---------------------------------------------------------------------------
+
+describe("EventIndexer cycle detection in event parsing (#1227)", () => {
+  it("terminates on cyclic event branches while still finding valid values on unaffected branches", async () => {
+    const TX_HASH = "d".repeat(64);
+    const SOURCE = `G${"F".repeat(55)}`;
+
+    // Build a self-referential and mutually cyclic branch placed BEFORE
+    // unaffected branches so findFirstMatchingValue must traverse and escape
+    // the cycle before reaching valid fields.
+    const cyclicBranch: Record<string, unknown> = { label: "cycle-root" };
+    const cyclicChild: Record<string, unknown> = { parent: cyclicBranch };
+    cyclicBranch.self = cyclicBranch;
+    cyclicBranch.child = cyclicChild;
+
+    const txCyclicMeta: Record<string, unknown> = { note: "tx-meta" };
+    txCyclicMeta.loop = txCyclicMeta;
+
+    mockClient.getLatestLedger.mockResolvedValue({ sequence: 20 });
+    mockClient.getEvents.mockResolvedValue({
+      events: [{ txHash: TX_HASH, ledger: 18 }],
+    });
+    mockClient.getTransaction.mockResolvedValue({
+      // Cyclic metadata appears before the unaffected sourceAccount branch.
+      meta: txCyclicMeta,
+      envelope: { sourceAccount: SOURCE },
+      events: [
+        {
+          // Cyclic branch appears before unaffected event fields.
+          cyclic: cyclicBranch,
+          payload: {
+            kind: "deposit",
+            details: {
+              amount: 750,
+              shares: 30,
+            },
+          },
+        },
+      ],
+    });
+
+    await indexer.poll();
+
+    const stored = indexer.getStore().events;
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({
+      type: "deposit",
+      address: SOURCE,
+      amount: 750,
+      shares: 30,
+      txHash: TX_HASH,
+      ledger: 18,
+    });
+  });
+
+  it("terminates cleanly on purely cyclic objects with no matching fields", async () => {
+    const txHash = "e".repeat(64);
+    const cyclicEvent: Record<string, unknown> = { unrelated: true };
+    cyclicEvent.self = cyclicEvent;
+
+    const client = {
+      getTransaction: jest.fn().mockResolvedValue({
+        metadata: cyclicEvent,
+        events: [cyclicEvent],
+      }),
+    };
+
+    await expect(
+      (indexer as any).processTransaction(client as any, txHash, 25),
+    ).resolves.toBeUndefined();
+    expect(indexer.getStore().events).toHaveLength(0);
+  });
+});

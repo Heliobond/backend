@@ -135,6 +135,48 @@ describe("CircuitBreaker", () => {
     });
   });
 
+  describe("CIRCUIT_BREAKER_COOLDOWN_MS env var", () => {
+    const originalEnv = { ...process.env };
+
+    afterEach(() => {
+      process.env = { ...originalEnv };
+      jest.resetModules();
+    });
+
+    async function loadConfig() {
+      jest.resetModules();
+      return (await import("../config")).config;
+    }
+
+    it("maps CIRCUIT_BREAKER_COOLDOWN_MS onto the effective recovery timeout", async () => {
+      process.env.CIRCUIT_BREAKER_COOLDOWN_MS = "15000";
+      delete process.env.RPC_BREAKER_RECOVERY_TIMEOUT_MS;
+
+      const config = await loadConfig();
+      expect(config.RPC_BREAKER_RECOVERY_TIMEOUT_MS).toBe(15000);
+    });
+
+    it("takes precedence over RPC_BREAKER_RECOVERY_TIMEOUT_MS", async () => {
+      process.env.CIRCUIT_BREAKER_COOLDOWN_MS = "12000";
+      process.env.RPC_BREAKER_RECOVERY_TIMEOUT_MS = "45000";
+
+      const config = await loadConfig();
+      expect(config.RPC_BREAKER_RECOVERY_TIMEOUT_MS).toBe(12000);
+    });
+
+    it("falls back to RPC_BREAKER_RECOVERY_TIMEOUT_MS and then default 30000", async () => {
+      delete process.env.CIRCUIT_BREAKER_COOLDOWN_MS;
+      process.env.RPC_BREAKER_RECOVERY_TIMEOUT_MS = "45000";
+
+      const legacyConfig = await loadConfig();
+      expect(legacyConfig.RPC_BREAKER_RECOVERY_TIMEOUT_MS).toBe(45000);
+
+      delete process.env.RPC_BREAKER_RECOVERY_TIMEOUT_MS;
+      const defaultConfig = await loadConfig();
+      expect(defaultConfig.RPC_BREAKER_RECOVERY_TIMEOUT_MS).toBe(30000);
+    });
+  });
+
   it("closes the circuit after a successful request", async () => {
     let currentTime = 0;
     jest.spyOn(Date, "now").mockImplementation(() => currentTime);
