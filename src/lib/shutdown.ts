@@ -73,9 +73,8 @@ export async function runShutdownSequence(steps: ShutdownStep[]): Promise<void> 
 export async function runShutdownWithDeadline(
   steps: ShutdownStep[],
   deadlineMs: number,
-  initialStep = "initialization",
 ): Promise<void> {
-  let currentStep = initialStep;
+  let currentStep = "initializing";
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const sequencePromise = runShutdownSequence(

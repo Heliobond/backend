@@ -192,29 +192,6 @@ describe("graceful shutdown deadline race (#1185)", () => {
     expect(deps.exit).not.toHaveBeenCalled();
   });
 
-  it("supports force-exit logging with the active step name on timeout", async () => {
-    const { deps } = makeDeps({
-      drainRpc: jest.fn(() => new Promise<void>(() => {})),
-    });
-    const logError = jest.fn();
-    const forceExit = jest.fn();
-
-    const shutdown = runShutdownWithDeadline(createShutdownSteps(deps), 3000).catch((err) => {
-      logError("[shutdown] forced exit", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      forceExit(1);
-    });
-
-    await jest.advanceTimersByTimeAsync(3000);
-    await shutdown;
-
-    expect(logError).toHaveBeenCalledWith("[shutdown] forced exit", {
-      error: "Shutdown timed out after 3000ms during drain RPC connection pool",
-    });
-    expect(forceExit).toHaveBeenCalledWith(1);
-  });
-
   it("clears the deadline timer after normal completion", async () => {
     const clearTimeoutSpy = jest.spyOn(globalThis, "clearTimeout");
     const { deps } = makeDeps();

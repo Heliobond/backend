@@ -17,7 +17,12 @@ import {
   withRpcRetry,
 } from "./stellar";
 import { config } from "../config";
-import { stellarRpcDuration, stellarRpcTotal, oracleSignerBalance } from "./prometheus";
+import {
+  observeStellarRpcCall,
+  stellarRpcDuration,
+  stellarRpcTotal,
+  oracleSignerBalance,
+} from "./prometheus";
 
 // Re-export so callers (scoreService, routes/batch) can `instanceof`-check the
 // exact error class the RPC layer throws, instead of comparing against a
@@ -84,7 +89,7 @@ export async function updateImpactScore(
     return withRpcConnection(async (client) => {
       const keypair = getAdminKeypair();
       const account = await withRpcRetry(
-        () => client.getAccount(keypair.publicKey()),
+        () => observeStellarRpcCall("getAccount", () => client.getAccount(keypair.publicKey())),
         "stellar:getAccount",
       );
 
@@ -130,7 +135,7 @@ export async function updateImpactScore(
         .build();
 
       const prepared = await withRpcRetry(
-        () => client.prepareTransaction(tx),
+        () => observeStellarRpcCall("prepareTransaction", () => client.prepareTransaction(tx)),
         "stellar:prepareTransaction",
       );
       const hash = await signAndSubmit(client, prepared.toXDR(), keypair);

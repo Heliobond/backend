@@ -5,6 +5,7 @@ import { RpcConnectionPool } from "./db-pool";
 import { CircuitBreaker } from "./circuit-breaker";
 import { withRetry, isTransientError } from "./retry";
 import {
+  observeStellarRpcCall,
   stellarRpcDuration,
   stellarRpcTotal,
   txSubmissionTotal,
@@ -198,7 +199,9 @@ async function _attemptSubmit(
     }),
   );
 
-  const accountResponse = await client.getLedgerEntries(accountKey);
+  const accountResponse = await observeStellarRpcCall("getLedgerEntries", () =>
+    client.getLedgerEntries(accountKey),
+  );
 
   // Each retry starts from the prepared transaction's operations and fee, but
   // refreshes its sequence from the ledger before signing.
@@ -215,7 +218,10 @@ async function _attemptSubmit(
   // Start latency timer
   const submitStartTime = Date.now();
 
-  const result = await withRpcRetry(() => client.sendTransaction(tx), "stellar:sendTransaction");
+  const result = await withRpcRetry(
+    () => observeStellarRpcCall("sendTransaction", () => client.sendTransaction(tx)),
+    "stellar:sendTransaction",
+  );
 
   if (result.status === "ERROR") {
     const errorString = JSON.stringify(result.errorResult);
@@ -235,7 +241,7 @@ async function _attemptSubmit(
       });
       timer = undefined;
       getResult = await withRpcRetry(
-        () => client.getTransaction(result.hash),
+        () => observeStellarRpcCall("getTransaction", () => client.getTransaction(result.hash)),
         "stellar:getTransaction",
       );
       if (++pollAttempts > config.POLL_MAX_ATTEMPTS)

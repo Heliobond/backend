@@ -458,8 +458,9 @@ function bootstrap(): void {
     assignRole(initialAdminUserId, "admin");
   }
 
-  // Initialize APM in background — errors are logged but don't block startup
-  initApm().catch((err: Error) => {
+  // Initialize APM before accepting traffic so auto-instrumentations (e.g. pg)
+  // hook modules before the first request; errors are logged and never block startup.
+  const apmInitPromise = initApm().catch((err: Error) => {
     logger.error("[startup] APM initialization failed:", { error: err.message });
   });
 
@@ -654,6 +655,8 @@ function bootstrap(): void {
   // so `gracefulShutdown.closeHttpServer` can still await the http
   // server instance.
   const serverPromise: Promise<import("http").Server> = (async () => {
+    await apmInitPromise;
+
     // First, start HTTP server
     const httpServer = await new Promise<import("http").Server>((resolve, reject) => {
       const server = app.listen(PORT, () => {
@@ -759,7 +762,6 @@ function bootstrap(): void {
 
     const shutdownTimeoutMs = config.SHUTDOWN_TIMEOUT_MS;
     const shutdownDeadlineMs = shutdownTimeoutMs * 3;
-    let shutdownStep = "initializing";
     logger.info(
       `[${signal}] graceful shutdown initiated (step timeout: ${shutdownTimeoutMs}ms, total timeout: ${shutdownDeadlineMs}ms)`,
     );
@@ -838,7 +840,7 @@ function bootstrap(): void {
     });
 
     try {
-      await runShutdownWithDeadline(steps, shutdownDeadlineMs, shutdownStep);
+      await runShutdownWithDeadline(steps, shutdownDeadlineMs);
     } catch (err) {
       logger.error("[shutdown] forced exit", {
         error: err instanceof Error ? err.message : String(err),

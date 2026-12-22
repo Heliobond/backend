@@ -215,7 +215,13 @@ describe("evaluateForecastAccuracy", () => {
   it("returns an explicit insufficient_history status with null metrics", () => {
     const result = evaluateForecastAccuracy(1, "power_output_kw", "naive", 100, 4);
     expect(result.status).toBe("insufficient_history");
-    expect(result.metrics).toEqual({ mae: null, rmse: null, mape: null, bias: null, sample_count: 0 });
+    expect(result.metrics).toEqual({
+      mae: null,
+      rmse: null,
+      mape: null,
+      bias: null,
+      sample_count: 0,
+    });
     expect(result.comparisons).toEqual([]);
   });
 
@@ -345,7 +351,13 @@ describe("forecast API routes", () => {
       .get("/api/forecast/accuracy/1?test_hours=100&training_hours=4")
       .expect(200);
     expect(res.body.status).toBe("insufficient_history");
-    expect(res.body.metrics).toEqual({ mae: null, rmse: null, mape: null, bias: null, sample_count: 0 });
+    expect(res.body.metrics).toEqual({
+      mae: null,
+      rmse: null,
+      mape: null,
+      bias: null,
+      sample_count: 0,
+    });
   });
 
   it("GET /api/forecast/accuracy/1?method=linear_trend — respects method", async () => {
@@ -399,7 +411,8 @@ describe("short historical input fallbacks (#1206)", () => {
 
   it("returns empty forecasts for an empty series (historyHours = 0) across all methods", () => {
     for (const method of getValidMethods()) {
-      const result = forecastProject(1, "power_output_kw", 6, method as any, 0);
+      if (!isMethodValid(method)) throw new Error(`Unexpected forecast method: ${method}`);
+      const result = forecastProject(1, "power_output_kw", 6, method, 0);
       expect(result.method).toBe(method);
       expect(result.horizon).toBe(6);
       expect(result.forecasts).toEqual([]);
@@ -416,7 +429,8 @@ describe("short historical input fallbacks (#1206)", () => {
     const singlePoint = generateHistory(1, "power_output_kw", 1)[0].value;
 
     for (const method of getValidMethods()) {
-      const result = forecastProject(1, "power_output_kw", horizon, method as any, 1);
+      if (!isMethodValid(method)) throw new Error(`Unexpected forecast method: ${method}`);
+      const result = forecastProject(1, "power_output_kw", horizon, method, 1);
       expect(result.forecasts).toHaveLength(horizon);
       for (const fp of result.forecasts) {
         expect(Number.isFinite(fp.value)).toBe(true);

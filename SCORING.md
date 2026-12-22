@@ -1,10 +1,10 @@
-# Scoring Formula Engine (`SCORING.md`)
+# Scoring Formula Engine
 
 This document describes the configurable scoring formula engine implemented in [`src/lib/scoring-formula.ts`](src/lib/scoring-formula.ts) and exposed via [`src/routes/scoring-formulas.ts`](src/routes/scoring-formulas.ts) at `/v1/scoring/formulas`.
 
 ## Overview
 
-Rather than a free-form expression parser, the engine computes **weighted averages** over four named numeric weights (`ScoringWeights`). Any omitted weight automatically inherits its value from `DEFAULT_WEIGHTS`.
+The engine computes **weighted averages** using four numeric weights. Omitted weights inherit their defaults. The formula API supports configuration and A/B previews. Activation updates the stored active selection. Scheduled score publishing still uses the standard scoring implementation.
 
 > **Persistence note:** Formulas are stored in an in-memory `Map<string, ScoringFormula>` with a single `activeFormulaId: string | null` pointer. Restarting the process clears all custom formulas and resets the active formula to `null` (default weights).
 
@@ -98,14 +98,19 @@ Additional validation/error conditions in `createFormula` and `/v1/scoring/formu
 - **Activation (`POST /:id/activate`):** Sets `active = false` on every stored formula, sets `active = true` on the target formula, and updates `activeFormulaId = id`.
 - **Rollback:** There is no dedicated rollback endpoint. To roll back:
   1. **Switch to a previous formula:** Call `POST /v1/scoring/formulas/<previous-id>/activate`.
-  2. **Revert to default weights:** Call `DELETE /v1/scoring/formulas/<active-id>`. Deleting the active formula clears `activeFormulaId` to `null`, so `getActiveFormula()` returns `null` and callers fall back to `DEFAULT_WEIGHTS`.
+  2. **Revert to default weights:** Call `DELETE /v1/scoring/formulas/<active-id>`. Deleting the active formula clears `activeFormulaId` to `null`, so the formula list reports `active: null`. The preview’s default comparison always uses `DEFAULT_WEIGHTS`.
 
 ## Example Workflow
+
+The examples use the default port, `3001`. The formula routes enforce configured IP
+whitelisting and admin rate limits. When `REQUEST_SIGNING_SECRET` is configured,
+include the required request-signing headers for each request. See the
+[API reference](API.md#18-custom-scoring-formulas--ab-testing).
 
 ### 1. Validate weights
 
 ```bash
-curl -X POST http://localhost:3000/v1/scoring/formulas/validate \
+curl -X POST http://localhost:3001/v1/scoring/formulas/validate \
   -H "Content-Type: application/json" \
   -d '{
     "weights": {
@@ -126,7 +131,7 @@ Response (`200 OK`):
 ### 2. Create a custom formula
 
 ```bash
-curl -X POST http://localhost:3000/v1/scoring/formulas \
+curl -X POST http://localhost:3001/v1/scoring/formulas \
   -H "Content-Type: application/json" \
   -d '{
     "id": "efficiency-focused-v1",
@@ -144,13 +149,13 @@ curl -X POST http://localhost:3000/v1/scoring/formulas \
 ### 3. Preview impact on a project (A/B test)
 
 ```bash
-curl http://localhost:3000/v1/scoring/formulas/efficiency-focused-v1/preview/1
+curl http://localhost:3001/v1/scoring/formulas/efficiency-focused-v1/preview/1
 ```
 
 ### 4. Activate the formula
 
 ```bash
-curl -X POST http://localhost:3000/v1/scoring/formulas/efficiency-focused-v1/activate
+curl -X POST http://localhost:3001/v1/scoring/formulas/efficiency-focused-v1/activate
 ```
 
 ## Valid Example Formulas
