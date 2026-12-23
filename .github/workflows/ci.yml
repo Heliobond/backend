@@ -125,6 +125,53 @@ jobs:
       - name: Test the security checks
         run: node --test 'scripts/*.test.mjs'
 
+  backup-restore:
+    name: Database backup and restore
+    needs: security-gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: ci-only-password
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.x"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build
+        run: bun run build
+
+      # Throwaway databases on the service container only. The script
+      # migrates, seeds representative rows, dumps, restores into a second
+      # database and checks records plus constraints after restore.
+      - name: Verify backup and restore
+        run: bash scripts/verify-backup-restore.sh
+
+
   container-build:
     name: Build production container
     needs: security-gates
