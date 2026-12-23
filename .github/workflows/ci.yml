@@ -134,7 +134,7 @@ jobs:
       contents: read
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_PASSWORD: ci-only-password
         ports:
@@ -168,16 +168,9 @@ jobs:
       # Throwaway databases on the service container only. The script
       # migrates, seeds representative rows, dumps, restores into a second
       # database and checks records plus constraints after restore.
-      # Pin the client to the service major version. A newer pg_dump
-      # emits settings the older server rejects on restore.
-      - name: Install PostgreSQL 16 client
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y postgresql-client-16
-
+      # Service major version matches the runner pg_dump client. A newer
+      # pg_dump emits settings an older server rejects on restore.
       - name: Verify backup and restore
-        env:
-          PATH: /usr/lib/postgresql/16/bin:${{ env.PATH }}
         run: bash scripts/verify-backup-restore.sh
 
 
