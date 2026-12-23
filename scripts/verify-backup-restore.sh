@@ -9,16 +9,31 @@ set -euo pipefail
 : "${PGPASSWORD:?PGPASSWORD is required}"
 export PGHOST PGPORT PGUSER PGPASSWORD
 
-SOURCE_DB="${SOURCE_DB:-heliobond_backup_source}"
-RESTORE_DB="${RESTORE_DB:-heliobond_backup_restore}"
-DUMP_FILE="$(mktemp -t heliobond-backup-XXXXXX.dump)"
-trap 'rm -f "$DUMP_FILE"' EXIT
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/heliobond-backup.XXXXXXXX")"
+DUMP_FILE="$WORK_DIR/backup.dump"
+SOURCE_DB="heliobond_backup_${WORK_DIR##*.}_source"
+RESTORE_DB="heliobond_backup_${WORK_DIR##*.}_restore"
+source_created=false
+restore_created=false
 
-psql_admin() { psql -v ON_ERROR_STOP=1 -d postgres "$@"; }
+psql_admin() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
 
-psql_admin -c "DROP DATABASE IF EXISTS \"$SOURCE_DB\""
-psql_admin -c "DROP DATABASE IF EXISTS \"$RESTORE_DB\""
+cleanup() {
+  local status=$?
+  if "$restore_created"; then
+    psql_admin -c "DROP DATABASE \"$RESTORE_DB\"" || status=1
+  fi
+  if "$source_created"; then
+    psql_admin -c "DROP DATABASE \"$SOURCE_DB\"" || status=1
+  fi
+  rm -f "$DUMP_FILE"
+  rmdir "$WORK_DIR"
+  exit "$status"
+}
+trap cleanup EXIT
+
 psql_admin -c "CREATE DATABASE \"$SOURCE_DB\""
+source_created=true
 
 # Migrate the source database with the compiled migrations.
 NODE_ENV=test DB_HOST="$PGHOST" DB_PORT="$PGPORT" DB_NAME="$SOURCE_DB" \
@@ -31,8 +46,8 @@ runMigrations()
 
 # Representative records across the migrated tables.
 psql -v ON_ERROR_STOP=1 -d "$SOURCE_DB" <<'SQL'
-INSERT INTO projects (id, name, wallet_address, chain)
-  VALUES (1, 'Backup check project', 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF', 'stellar');
+INSERT INTO projects (name, wallet_address, chain)
+  VALUES ('Backup check project', 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF', 'stellar');
 INSERT INTO score_history (project_id, credit_quality, green_impact, tx_hash, timestamp)
   VALUES (1, 80, 90, 'backup-check-tx', 1767225600);
 INSERT INTO vault_events (ledger, tx_hash, event_index, type, address, usdc, shares, ts, source_key)
@@ -47,7 +62,8 @@ SQL
 
 pg_dump --format=custom --no-owner --no-privileges -d "$SOURCE_DB" -f "$DUMP_FILE"
 psql_admin -c "CREATE DATABASE \"$RESTORE_DB\""
-pg_restore --no-owner --no-privileges -d "$RESTORE_DB" "$DUMP_FILE"
+restore_created=true
+pg_restore --exit-on-error --no-owner --no-privileges -d "$RESTORE_DB" "$DUMP_FILE"
 
 # Records and migrated state survived the restore.
 psql -v ON_ERROR_STOP=1 -d "$RESTORE_DB" <<'SQL'
@@ -77,15 +93,45 @@ BEGIN
 END $$;
 SQL
 
-# Constraints still bite after restore: FK, unique wallet, unique vault event.
-expect_failure() {
-  if psql -v ON_ERROR_STOP=1 -d "$RESTORE_DB" -c "$1" >/dev/null 2>&1; then
-    echo "expected constraint failure but statement succeeded: $1" >&2
-    exit 1
-  fi
-}
-expect_failure "INSERT INTO score_history (project_id, credit_quality, green_impact, timestamp) VALUES (999, 1, 1, 1)"
-expect_failure "INSERT INTO projects (name, wallet_address) VALUES ('dupe', 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF')"
-expect_failure "INSERT INTO vault_events (ledger, tx_hash, event_index, type, address, ts, source_key) VALUES (101, 'vault-backup-tx', 0, 'deposit', 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF', 1767225600, 'backup-check')"
+# Check the SQLSTATE and named constraint so unrelated errors fail the test.
+psql -X -v ON_ERROR_STOP=1 -d "$RESTORE_DB" <<'SQL'
+DO $$
+DECLARE
+  violated_constraint text;
+BEGIN
+  BEGIN
+    INSERT INTO score_history (project_id, credit_quality, green_impact, timestamp)
+      VALUES (999, 1, 1, 1);
+    RAISE EXCEPTION 'expected score_history project foreign key violation';
+  EXCEPTION WHEN foreign_key_violation THEN
+    GET STACKED DIAGNOSTICS violated_constraint = CONSTRAINT_NAME;
+    IF violated_constraint IS DISTINCT FROM 'score_history_project_id_foreign' THEN
+      RAISE;
+    END IF;
+  END;
+
+  BEGIN
+    INSERT INTO projects (name, wallet_address)
+      VALUES ('dupe', 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF');
+    RAISE EXCEPTION 'expected projects wallet uniqueness violation';
+  EXCEPTION WHEN unique_violation THEN
+    GET STACKED DIAGNOSTICS violated_constraint = CONSTRAINT_NAME;
+    IF violated_constraint IS DISTINCT FROM 'projects_wallet_address_unique' THEN
+      RAISE;
+    END IF;
+  END;
+
+  BEGIN
+    INSERT INTO vault_events (ledger, tx_hash, event_index, type, address, usdc, shares, ts, source_key)
+      VALUES (101, 'vault-backup-tx', 0, 'deposit', 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF', 10, 5, 1767225600, 'backup-check');
+    RAISE EXCEPTION 'expected vault event uniqueness violation';
+  EXCEPTION WHEN unique_violation THEN
+    GET STACKED DIAGNOSTICS violated_constraint = CONSTRAINT_NAME;
+    IF violated_constraint IS DISTINCT FROM 'vault_events_source_event_unique' THEN
+      RAISE;
+    END IF;
+  END;
+END $$;
+SQL
 
 echo "backup/restore verification passed"

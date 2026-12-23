@@ -12,12 +12,14 @@ Defaults are read from the environment once, when the process starts:
 
 | Chain | Enabled when | RPC setting | Default RPC | Contract setting |
 | --- | --- | --- | --- | --- |
-| `stellar` | always | `STELLAR_RPC_URL` | `https://soroban-testnet.stellar.org` | none in the registry |
+| `stellar` | enabled by default | `STELLAR_RPC_URL` | `https://soroban-testnet.stellar.org` | none in the registry |
 | `ethereum` | `ETH_RPC_URL` is set | `ETH_RPC_URL` | empty | `ETH_CONTRACT_ADDRESS` |
 | `polygon` | `POLYGON_RPC_URL` is set | `POLYGON_RPC_URL` | empty | `POLYGON_CONTRACT_ADDRESS` |
 
-Example, with no credentials in it. RPC URLs that carry an API key belong
-in the deployment secret store, not in a committed file:
+Use credential-free URLs for the registry. The public chain endpoints return
+registry URLs verbatim, including values supplied via environment variables or
+PATCH. Configure the Stellar submission client separately through `RPC_URL`.
+`STELLAR_RPC_URL` controls the registry entry.
 
 ```bash
 STELLAR_RPC_URL=https://soroban-testnet.stellar.org
@@ -35,7 +37,7 @@ and `.env` is covered in [CONFIG.md](CONFIG.md).
 
 - `GET /v1/chains` lists every configured chain plus the ids currently
   enabled. `GET /v1/chains/:id` returns one chain, or 404 for an unknown
-  id. Both reads are public; the registry holds no secret material.
+  id. Both reads are public and include the configured `rpcUrl`.
 - `PATCH /v1/chains/:id` updates `enabled`, `rpcUrl`, `contractAddress`
   or `name`. Only fields present in the body change; omitted fields keep
   their current values, and `contractAddress: null` clears the address.

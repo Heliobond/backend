@@ -171,7 +171,14 @@ jobs:
       # Service major version matches the runner pg_dump client. A newer
       # pg_dump emits settings an older server rejects on restore.
       - name: Verify backup and restore
-        run: bash scripts/verify-backup-restore.sh
+        run: |
+          # Keep a pre-existing database at the old default name to catch
+          # accidental deletion or reuse of another database.
+          createdb heliobond_backup_source
+          psql -X -v ON_ERROR_STOP=1 -d heliobond_backup_source -c 'CREATE TABLE sentinel (id integer)'
+          bash scripts/verify-backup-restore.sh
+          psql -X -v ON_ERROR_STOP=1 -d heliobond_backup_source -c 'SELECT id FROM sentinel'
+          test "$(psql -XAt -d postgres -c "SELECT count(*) FROM pg_database WHERE datname LIKE 'heliobond_backup_%'")" = 1
 
 
   container-build:
