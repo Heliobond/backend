@@ -39,6 +39,9 @@ PROJECT_REGISTRY_CONTRACT_ID=...
 ```
 All other variables have sensible defaults for local development.
 
+Which source wins when a variable is set in both your shell and `.env`,
+and how aliases resolve, is covered in [CONFIG.md](CONFIG.md).
+
 ### Environment Variables Reference
 
 | Variable | Required | Default | Description |
