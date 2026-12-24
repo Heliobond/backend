@@ -13,6 +13,7 @@
 
 import request from "supertest";
 import express, { Express } from "express";
+import rateLimit from "express-rate-limit";
 import { Keypair } from "@stellar/stellar-sdk";
 import { walletAuth, walletChallenge } from "../middleware/walletAuth";
 import { errorHandler } from "../middleware/errors";
@@ -28,7 +29,14 @@ function buildApp(): Express {
       },
     }),
   );
-  app.post("/protected", walletAuth, (req, res) => {
+  const testLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 1_000,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  app.use(testLimiter);
+  app.post("/protected", testLimiter, walletAuth, (req, res) => {
     res.json({ ok: true, wallet: req.walletAddress });
   });
   app.use(errorHandler);

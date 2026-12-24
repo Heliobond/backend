@@ -18,6 +18,7 @@ import { Request, Response, NextFunction } from "express";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { createHash } from "crypto";
 import { errorBody } from "./errors";
+import { getWalletReplayStore } from "../lib/walletAuthReplayStore";
 
 declare global {
   namespace Express {
@@ -33,7 +34,11 @@ declare global {
 const ADDRESS_HEADER = "x-wallet-address";
 const SIGNATURE_HEADER = "x-wallet-signature";
 const TIMESTAMP_HEADER = "x-wallet-timestamp";
-const MAX_TIMESTAMP_AGE_MS = 5 * 60 * 1000;
+const NONCE_HEADER = "x-wallet-nonce";
+export const MAX_TIMESTAMP_AGE_MS = 5 * 60 * 1000;
+const MAX_NONCE_LENGTH = 128;
+const VALID_NONCE_RE = /^[\x21-\x39\x3b-\x7e]{1,128}$/;
+const inFlightChallenges = new Set<string>();
 
 function signatureRequired(): boolean {
   // Fail closed: the default is `true`. Only an explicit opt-out via
@@ -67,6 +72,7 @@ export function walletChallenge(
   method: string,
   path: string,
   body: string | Buffer | unknown,
+  nonce?: string,
 ): string {
   const bodyBytes =
     typeof body === "string"
@@ -77,7 +83,8 @@ export function walletChallenge(
           ? ""
           : canonicalJson(body);
   const bodyHash = createHash("sha256").update(bodyBytes).digest("hex");
-  return `heliobond-wallet-auth:${timestamp}:${method.toUpperCase()}:${path}:${bodyHash}`;
+  const nonceSegment = nonce !== undefined ? `${nonce}:` : "";
+  return `heliobond-wallet-auth:${timestamp}:${nonceSegment}${method.toUpperCase()}:${path}:${bodyHash}`;
 }
 
 /**
@@ -87,7 +94,7 @@ export function walletChallenge(
  * client that chose to canonicalize instead of preserving raw bytes still
  * verifies.
  */
-function challengeForRequest(req: Request, timestamp: string): string {
+function challengeForRequest(req: Request, timestamp: string, nonce?: string): string {
   const raw = req.rawBody;
   const bodyBytes =
     raw && raw.length > 0
@@ -95,7 +102,17 @@ function challengeForRequest(req: Request, timestamp: string): string {
       : req.body === undefined
         ? ""
         : canonicalJson(req.body);
-  return walletChallenge(timestamp, req.method, `${req.baseUrl}${req.path}`, bodyBytes);
+  return walletChallenge(timestamp, req.method, `${req.baseUrl}${req.path}`, bodyBytes, nonce);
+}
+
+function parseNonceHeader(req: Request): { ok: true; nonce?: string } | { ok: false } {
+  const rawHeader = req.headers[NONCE_HEADER];
+  if (rawHeader === undefined) return { ok: true };
+  if (Array.isArray(rawHeader)) return { ok: false };
+  if (rawHeader.length > MAX_NONCE_LENGTH || !VALID_NONCE_RE.test(rawHeader)) {
+    return { ok: false };
+  }
+  return { ok: true, nonce: rawHeader };
 }
 
 function parseTimestampMs(timestamp: string): number | null {
@@ -104,50 +121,67 @@ function parseTimestampMs(timestamp: string): number | null {
   return parsed;
 }
 
-function verifySignature(
+type VerifiedChallenge = { valid: true; challenge: string; timestampMs: number } | { valid: false };
+
+function verifySignedChallenge(
   req: Request,
   address: string,
   signature: string,
   timestamp: string,
-): boolean {
+  nonce: string | undefined,
+  nowMs: number,
+): VerifiedChallenge {
   const timestampMs = parseTimestampMs(timestamp);
-  if (timestampMs === null || Math.abs(Date.now() - timestampMs) > MAX_TIMESTAMP_AGE_MS) {
-    return false;
+  if (timestampMs === null || Math.abs(nowMs - timestampMs) > MAX_TIMESTAMP_AGE_MS) {
+    return { valid: false };
   }
   let keypair: Keypair;
   try {
     keypair = Keypair.fromPublicKey(address);
   } catch {
-    return false;
+    return { valid: false };
   }
-  const challenge = challengeForRequest(req, timestamp);
+  const challenge = challengeForRequest(req, timestamp, nonce);
   let signatureBytes: Buffer;
   try {
     signatureBytes = Buffer.from(signature, "base64");
   } catch {
-    return false;
+    return { valid: false };
   }
   try {
-    return keypair.verify(Buffer.from(challenge, "utf8"), signatureBytes);
+    if (!keypair.verify(Buffer.from(challenge, "utf8"), signatureBytes)) {
+      return { valid: false };
+    }
+    return { valid: true, challenge, timestampMs };
   } catch {
-    return false;
+    return { valid: false };
   }
 }
 
 /** Verify ownership of the expected wallet even when development auth is relaxed. */
 export function hasSignedWalletProof(req: Request, expectedAddress: string): boolean {
-  return verifySignature(
+  const parsedNonce = parseNonceHeader(req);
+  if (!parsedNonce.ok) return false;
+  return verifySignedChallenge(
     req,
     expectedAddress,
     req.header(SIGNATURE_HEADER) ?? "",
     req.header(TIMESTAMP_HEADER) ?? "",
-  );
+    parsedNonce.nonce,
+    Date.now(),
+  ).valid;
 }
 
-export function walletAuth(req: Request, res: Response, next: NextFunction): void {
+export async function walletAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const address = String(req.header(ADDRESS_HEADER) ?? "").trim();
   if (!address || !StrKey.isValidEd25519PublicKey(address)) {
     res.status(401).json(errorBody("unauthorized", `Missing or invalid ${ADDRESS_HEADER} header`));
+    return;
+  }
+
+  const parsedNonce = parseNonceHeader(req);
+  if (!parsedNonce.ok) {
+    res.status(401).json(errorBody("unauthorized", `Invalid ${NONCE_HEADER} header`));
     return;
   }
 
@@ -162,8 +196,42 @@ export function walletAuth(req: Request, res: Response, next: NextFunction): voi
         );
       return;
     }
-    if (!verifySignature(req, address, signature, timestamp)) {
+    const nowMs = Date.now();
+    const verified = verifySignedChallenge(
+      req,
+      address,
+      signature,
+      timestamp,
+      parsedNonce.nonce,
+      nowMs,
+    );
+    if (!verified.valid) {
       res.status(401).json(errorBody("unauthorized", "Invalid wallet signature"));
+      return;
+    }
+
+    const challengeKey = createHash("sha256")
+      .update(`${address}:${verified.challenge}`)
+      .digest("hex");
+    if (inFlightChallenges.has(challengeKey)) {
+      res.status(401).json(errorBody("unauthorized", "Replayed wallet signature"));
+      return;
+    }
+
+    inFlightChallenges.add(challengeKey);
+    let claimed: boolean;
+    try {
+      const expiresAtMs = verified.timestampMs + MAX_TIMESTAMP_AGE_MS;
+      claimed = await getWalletReplayStore().claim(challengeKey, address, nowMs, expiresAtMs);
+    } catch (err) {
+      next(err);
+      return;
+    } finally {
+      inFlightChallenges.delete(challengeKey);
+    }
+
+    if (!claimed) {
+      res.status(401).json(errorBody("unauthorized", "Replayed wallet signature"));
       return;
     }
   }
