@@ -16,6 +16,7 @@ import express, { Express } from "express";
 import { Keypair } from "@stellar/stellar-sdk";
 import { walletAuth, walletChallenge } from "../middleware/walletAuth";
 import { errorHandler } from "../middleware/errors";
+import { createRateLimiter } from "../middleware/rateLimit";
 
 function buildApp(): Express {
   const app = express();
@@ -28,6 +29,7 @@ function buildApp(): Express {
       },
     }),
   );
+  app.use(createRateLimiter(60_000, 1_000));
   app.post("/protected", walletAuth, (req, res) => {
     res.json({ ok: true, wallet: req.walletAddress });
   });
