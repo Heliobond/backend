@@ -233,4 +233,10 @@ describe("PostgreSQL Database Circuit Breaker (#1174)", () => {
     expect(recoveredReadiness.checks.db_circuit).toBe(true);
     expect(dbBreaker.getState()).toBe("CLOSED");
   });
+
+  it("preserves jest.spyOn(pool, 'query').mockResolvedValue compatibility across proxy traps", async () => {
+    const spy = jest.spyOn(pool, "query").mockResolvedValue({ rows: [] } as never);
+    await expect(pool.query("SELECT 1")).resolves.toEqual({ rows: [] });
+    spy.mockRestore();
+  });
 });

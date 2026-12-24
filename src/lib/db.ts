@@ -48,6 +48,32 @@ function rejectDegraded<T>(): Promise<T> {
 }
 
 let poolInstance: PgPool | null = null;
+let rawConnectFn: PgPool["connect"] | null = null;
+
+function attachBreakerToPool(instance: PgPool): PgPool {
+  const origConnect = instance.connect.bind(instance) as (...a: unknown[]) => unknown;
+  const origQuery = instance.query.bind(instance) as (...a: unknown[]) => unknown;
+  rawConnectFn = origConnect as PgPool["connect"];
+
+  instance.connect = ((...args: unknown[]) => {
+    if (args.length > 0 && typeof args[args.length - 1] === "function") {
+      return origConnect(...args);
+    }
+    return dbBreaker.execute(
+      () => acquirePoolClient(origConnect as () => Promise<PoolClient>),
+      rejectDegraded,
+    );
+  }) as PgPool["connect"];
+
+  instance.query = ((...args: unknown[]) => {
+    if (args.length > 0 && typeof args[args.length - 1] === "function") {
+      return origQuery(...args);
+    }
+    return dbBreaker.execute(() => origQuery(...args) as Promise<unknown>, rejectDegraded);
+  }) as PgPool["query"];
+
+  return instance;
+}
 
 function getPool(): PgPool {
   if (!poolInstance) {
@@ -56,26 +82,28 @@ function getPool(): PgPool {
     // first database query executes (#1231).
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { Pool } = require("pg") as typeof import("pg");
-    poolInstance = new Pool({
-      host: config.DB_HOST,
-      port: config.DB_PORT,
-      database: config.DB_NAME,
-      user: config.DB_USER,
-      password: config.DB_PASSWORD,
-      max: config.DB_POOL_MAX,
-      connectionTimeoutMillis: config.DB_POOL_ACQUIRE_TIMEOUT_MS,
-      ssl:
-        config.NODE_ENV === "production" || config.NODE_ENV === "staging" ? getSslConfig() : false,
-    });
+    poolInstance = attachBreakerToPool(
+      new Pool({
+        host: config.DB_HOST,
+        port: config.DB_PORT,
+        database: config.DB_NAME,
+        user: config.DB_USER,
+        password: config.DB_PASSWORD,
+        max: config.DB_POOL_MAX,
+        connectionTimeoutMillis: config.DB_POOL_ACQUIRE_TIMEOUT_MS,
+        ssl:
+          config.NODE_ENV === "production" || config.NODE_ENV === "staging" ? getSslConfig() : false,
+      }),
+    );
   }
   return poolInstance;
 }
 
 async function acquirePoolClient(
-  instance: PgPool,
+  connectFn: () => Promise<PoolClient>,
   acquireTimeoutMs = config.DB_POOL_ACQUIRE_TIMEOUT_MS ?? 5_000,
 ): Promise<PoolClient> {
-  const connectPromise = instance.connect();
+  const connectPromise = connectFn();
   if (!acquireTimeoutMs || acquireTimeoutMs <= 0) {
     return connectPromise;
   }
@@ -105,10 +133,10 @@ export async function withDbConnection<T>(
   fn: (client: PoolClient) => Promise<T>,
   acquireTimeoutMs?: number,
 ): Promise<T> {
-  const client = await dbBreaker.execute<PoolClient>(
-    () => acquirePoolClient(getPool(), acquireTimeoutMs),
-    rejectDegraded,
-  );
+  const client = await dbBreaker.execute<PoolClient>(() => {
+    getPool();
+    return acquirePoolClient(rawConnectFn as () => Promise<PoolClient>, acquireTimeoutMs);
+  }, rejectDegraded);
   try {
     return await fn(client);
   } finally {
@@ -119,42 +147,27 @@ export async function withDbConnection<T>(
 /** Reset the cached pool instance and database circuit breaker (intended for tests). */
 export function resetDbPoolForTests(): void {
   poolInstance = null;
+  rawConnectFn = null;
   dbBreaker.reset();
 }
 
 /** Inject a custom/mock pool instance for unit tests. */
 export function setDbPoolForTests(mockPool: PgPool | null): void {
-  poolInstance = mockPool;
+  rawConnectFn = null;
+  poolInstance = mockPool ? attachBreakerToPool(mockPool) : null;
 }
 
 // Connects and loads `pg` lazily, so importing this module never opens a
 // connection or loads `pg` before OpenTelemetry instrumentation is active.
 export const pool: PgPool = new Proxy({} as PgPool, {
   get(_target, prop) {
-    if (prop === "connect") {
-      return (...args: unknown[]) => {
-        if (args.length > 0 && typeof args[args.length - 1] === "function") {
-          const instance = getPool();
-          return (instance.connect as (...a: unknown[]) => unknown).apply(instance, args);
-        }
-        return dbBreaker.execute(() => acquirePoolClient(getPool()), rejectDegraded);
-      };
-    }
-    if (prop === "query") {
-      return (...args: unknown[]) => {
-        if (args.length > 0 && typeof args[args.length - 1] === "function") {
-          const instance = getPool();
-          return (instance.query as (...a: unknown[]) => unknown).apply(instance, args);
-        }
-        return dbBreaker.execute(() => {
-          const instance = getPool();
-          return (instance.query as (...a: unknown[]) => Promise<unknown>).apply(instance, args);
-        }, rejectDegraded);
-      };
-    }
     const instance = getPool();
     const value = Reflect.get(instance, prop, instance);
-    if (typeof value === "function" && !(value as { _isMockFunction?: boolean })._isMockFunction) {
+    if (
+      typeof value === "function" &&
+      !(value as { _isMockFunction?: boolean; mock?: unknown })._isMockFunction &&
+      !("mock" in value)
+    ) {
       return value.bind(instance);
     }
     return value;
