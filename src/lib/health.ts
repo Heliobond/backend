@@ -4,7 +4,7 @@ import type { BreakerMetrics } from "./circuit-breaker";
 import { getSourceHealth, getOutageState, getCacheStats } from "./satellite-sources";
 import { getMigrationHealth } from "./migrations";
 import { listFlags } from "./feature-flags";
-import { pool as dbPool } from "./db";
+import { pool as dbPool, dbBreaker } from "./db";
 import { config } from "../config";
 
 const startedAt = Date.now();
@@ -52,6 +52,7 @@ export interface HealthReport {
   migrations: Awaited<ReturnType<typeof getMigrationHealth>>;
   feature_flags: { loaded_count: number };
   database: { connected: boolean };
+  db_circuit_breaker?: BreakerMetrics;
 }
 
 export async function getHealth(): Promise<HealthReport> {
@@ -68,10 +69,12 @@ export async function getHealth(): Promise<HealthReport> {
   const circuitBreaker = rpcBreaker.getMetrics();
   const outage = getOutageState();
   const rpcCircuitReady = rpcBreaker.getState() !== "OPEN";
+  const dbCircuitReady = dbBreaker ? dbBreaker.getState() !== "OPEN" : true;
 
   return {
     status:
       dbConnected &&
+      dbCircuitReady &&
       rpcMetrics.healthy > 0 &&
       outage.consecutiveFailures < 3 &&
       rpcCircuitReady
@@ -92,6 +95,7 @@ export async function getHealth(): Promise<HealthReport> {
     migrations: await getMigrationHealth(),
     feature_flags: { loaded_count: Object.keys(listFlags()).length },
     database: { connected: dbConnected },
+    ...(dbBreaker ? { db_circuit_breaker: dbBreaker.getMetrics() } : {}),
   };
 }
 
@@ -136,17 +140,20 @@ export async function getReadiness(): Promise<ReadinessReport> {
     // leave dbReady false; not_ready will be reported to the caller
   }
 
+  const dbCircuitReady = dbBreaker ? dbBreaker.getState() !== "OPEN" : true;
   const migrationsReady = dbReady && (await getMigrationHealth()).status === "healthy";
   return {
-    status: dbReady && migrationsReady && rpcReady && satelliteReady && rpcCircuitReady
-      ? "ready"
-      : "not_ready",
+    status:
+      dbReady && migrationsReady && rpcReady && satelliteReady && rpcCircuitReady && dbCircuitReady
+        ? "ready"
+        : "not_ready",
     checks: {
       database: dbReady,
       migrations: migrationsReady,
       rpc_pool: rpcReady,
       satellite: satelliteReady,
       rpc_circuit: rpcCircuitReady,
+      ...(dbBreaker ? { db_circuit: dbCircuitReady } : {}),
     },
   };
 }

@@ -56,10 +56,19 @@ The circuit breaker interacts closely with the pool and retry settings in [`src/
 
 ## Observability
 
-- **Prometheus gauge**: `circuit_breaker_state{name="StellarRPC"}` (`0` = `CLOSED`, `1` = `HALF_OPEN`, `2` = `OPEN`), exposed at `GET /metrics`.
-- **Liveness (`/health`)**: Includes `circuit_breaker` metrics (`state`, `consecutiveFailures`, `totalFailures`, `totalSuccesses`, `openedAt`, `halfOpenTrialInFlight`) and marks top-level `status: "degraded"` while `OPEN`.
-- **Readiness (`/ready`)**: Returns `503` with `checks.rpc_circuit: false` while `OPEN`.
-- **Structured logs**: Every transition logs a warning (`[StellarRPC] circuit state: CLOSED → OPEN`, etc.) with `from`, `to`, and `consecutiveFailures`.
+- **Prometheus gauge**: `circuit_breaker_state{name="StellarRPC"}` and `circuit_breaker_state{name="PostgreSQL"}` (`0` = `CLOSED`, `1` = `HALF_OPEN`, `2` = `OPEN`), exposed at `GET /metrics`.
+- **Liveness (`/health`)**: Includes `circuit_breaker` (`StellarRPC`) and `db_circuit_breaker` (`PostgreSQL`) metrics (`state`, `consecutiveFailures`, `totalFailures`, `totalSuccesses`, `openedAt`, `halfOpenTrialInFlight`) and marks top-level `status: "degraded"` while either circuit is `OPEN`.
+- **Readiness (`/ready`)**: Returns `503` with `checks.rpc_circuit: false` or `checks.db_circuit: false` while the respective circuit is `OPEN`.
+- **Structured logs**: Every transition logs a warning (`[StellarRPC] circuit state: CLOSED → OPEN`, `[PostgreSQL] circuit state: CLOSED → OPEN`, etc.) with `from`, `to`, and `consecutiveFailures`.
+
+## PostgreSQL Pool Circuit Breaker
+
+Database pool acquisition and queries through [`src/lib/db.ts`](../src/lib/db.ts) (`pool.query`, `pool.connect`, and `withDbConnection`) are guarded by `dbBreaker` (named `"PostgreSQL"`):
+
+- **Bounded acquisition**: Pool checkout enforces `DB_POOL_ACQUIRE_TIMEOUT_MS` (default `5000` ms) and releases any late-resolving client if a timeout wins first.
+- **Selective failure classification**: Connection, socket, and pool-acquisition failures trip `dbBreaker`, whereas SQL application errors (`22xxx` data exception, `23xxx` constraint violation, `42xxx` syntax/access rule, `P0xxx` PL/pgSQL raise) propagate without opening the circuit.
+- **Fast-fail & single-canary recovery**: While `OPEN`, calls fail immediately with `DatabaseDegradedError` instead of blocking up to `DB_POOL_ACQUIRE_TIMEOUT_MS`. After `DB_BREAKER_RECOVERY_TIMEOUT_MS` (defaulting to `CIRCUIT_BREAKER_COOLDOWN_MS`, `30000` ms), a single `HALF_OPEN` probe is admitted while concurrent callers continue failing fast until recovery succeeds.
+- **Env overrides**: `DB_BREAKER_FAILURE_THRESHOLD` (falls back to `CIRCUIT_BREAKER_THRESHOLD` → `5`) and `DB_BREAKER_RECOVERY_TIMEOUT_MS` (falls back to `CIRCUIT_BREAKER_COOLDOWN_MS` → `30000`).
 
 ## Operator tuning examples
 
