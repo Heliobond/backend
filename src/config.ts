@@ -143,6 +143,14 @@ function buildConfig() {
       "CIRCUIT_BREAKER_COOLDOWN_MS",
       numEnv("RPC_BREAKER_RECOVERY_TIMEOUT_MS", 30000),
     ),
+    DB_BREAKER_FAILURE_THRESHOLD: numEnv(
+      "DB_BREAKER_FAILURE_THRESHOLD",
+      numEnv("CIRCUIT_BREAKER_THRESHOLD", 5),
+    ),
+    DB_BREAKER_RECOVERY_TIMEOUT_MS: numEnv(
+      "DB_BREAKER_RECOVERY_TIMEOUT_MS",
+      numEnv("CIRCUIT_BREAKER_COOLDOWN_MS", 30000),
+    ),
 
     /** Transaction retries */
     TX_MAX_RETRIES: numEnv("TX_MAX_RETRIES", 10),

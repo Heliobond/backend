@@ -89,6 +89,10 @@ declare namespace NodeJS {
     RPC_BREAKER_FAILURE_THRESHOLD?: string;
     /** Integer ms the breaker stays open before a probe. Default: 30000 */
     RPC_BREAKER_RECOVERY_TIMEOUT_MS?: string;
+    /** Integer consecutive DB connection/pool failures that open the DB breaker. Default: 5 */
+    DB_BREAKER_FAILURE_THRESHOLD?: string;
+    /** Integer ms the DB breaker stays open before a probe. Default: 30000 */
+    DB_BREAKER_RECOVERY_TIMEOUT_MS?: string;
     /** Integer transaction retry attempts. Default: 4 */
     TX_MAX_RETRIES?: string;
     /** Integer ms base backoff between retries. Default: 200 */

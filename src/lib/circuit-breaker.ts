@@ -12,6 +12,8 @@ export interface CircuitBreakerConfig {
   failureThreshold: number;
   recoveryTimeoutMs: number;
   name?: string;
+  /** Optional predicate deciding whether a thrown error counts toward tripping the circuit. */
+  isFailure?: (err: unknown) => boolean;
 }
 
 export interface BreakerMetrics {
@@ -47,6 +49,7 @@ export class CircuitBreaker {
       failureThreshold: config.failureThreshold ?? 5,
       recoveryTimeoutMs: config.recoveryTimeoutMs ?? 30_000,
       name: config.name ?? "CircuitBreaker",
+      isFailure: config.isFailure ?? (() => true),
     };
     circuitBreakerState.set({ name: this.config.name }, 0);
   }
@@ -80,8 +83,12 @@ export class CircuitBreaker {
       this.onSuccess();
       return result;
     } catch (err) {
-      this.onFailure();
-      if (fallback && this.state === "OPEN") return fallback();
+      if (this.config.isFailure(err)) {
+        this.onFailure();
+        if (fallback && this.state === "OPEN") return fallback();
+      } else if (this.state === "HALF_OPEN") {
+        this.onSuccess();
+      }
       throw err;
     } finally {
       // Only the trial owner clears the flag, so a rejected caller can never
