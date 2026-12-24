@@ -8,10 +8,10 @@
 
 import request from "supertest";
 import express, { Express } from "express";
+import rateLimit from "express-rate-limit";
 import { Keypair } from "@stellar/stellar-sdk";
 import { MAX_TIMESTAMP_AGE_MS, walletAuth, walletChallenge } from "../middleware/walletAuth";
 import { errorHandler } from "../middleware/errors";
-import { createRateLimiter } from "../middleware/rateLimit";
 import {
   InMemoryWalletReplayStore,
   PostgresWalletReplayStore,
@@ -30,8 +30,14 @@ function buildProtectedApp(): Express {
       },
     }),
   );
-  app.use(createRateLimiter(60_000, 1_000));
-  app.post("/v1/creators/applications", walletAuth, (req, res) => {
+  const replayTestLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 1_000,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  app.use(replayTestLimiter);
+  app.post("/v1/creators/applications", replayTestLimiter, walletAuth, (req, res) => {
     res.status(201).json({ ok: true, wallet: req.walletAddress });
   });
   app.use(errorHandler);
