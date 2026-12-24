@@ -30,12 +30,7 @@ Endpoints that return unsigned transactions (`GET /v1/creators/applications/:id/
     "resource_assembly_required": true,
     "authorization_required": true,
     "signing_required": true,
-    "steps": [
-      "simulateTransaction",
-      "assembleTransaction",
-      "signTransaction",
-      "sendTransaction"
-    ],
+    "steps": ["simulateTransaction", "assembleTransaction", "signTransaction", "sendTransaction"],
     "instructions": "This transaction is unsigned and unprepared. Before signing, the wallet or client must simulate the transaction via Soroban RPC (simulateTransaction) and assemble the authorization footprint and resource fees (assembleTransaction or prepareTransaction), sign with the source account secret key, and submit via sendTransaction."
   }
 }
@@ -47,13 +42,21 @@ Endpoints that return unsigned transactions (`GET /v1/creators/applications/:id/
 
 The unsigned transactions encode the registry arguments exactly, in contract order:
 
-| Function | Arguments |
-| --- | --- |
-| `set_whitelist` | `account: Address`, `status: bool`, `valid_until: u64` |
+| Function         | Arguments                                                                            |
+| ---------------- | ------------------------------------------------------------------------------------ |
+| `set_whitelist`  | `account: Address`, `status: bool`, `valid_until: u64`                               |
 | `create_project` | `creator: Address`, `uri: String`, `maturity_date: u64`, `metadata_hash: BytesN<32>` |
 
 - **`valid_until`**: pass `whitelist_valid_until` (unix seconds, decimal string or integer) with the admin approval `PATCH`. If it is omitted or `0`, the whitelist is **permanent**: the registry only enforces expiry when `valid_until > 0`. The approval response echoes the encoded value as `set_whitelist_valid_until`.
 - **`maturity_date`**: supply it as a decimal query parameter. It is parsed as an exact u64 (`0`–`18446744073709551615`) and echoed back as a decimal **string**, so values above `Number.MAX_SAFE_INTEGER` are never rounded. Out-of-range or non-integer values return `400`.
+
+## Wallet Signature & Replay Prevention
+
+Creator endpoints protected by `walletAuth` verify Ed25519 signatures over `heliobond-wallet-auth:<timestamp>:[<nonce>:]<METHOD>:<path>:<sha256(body)>` within a `±5 minute` (`MAX_TIMESTAMP_AGE_MS`) clock-skew window:
+
+- Every verified `(walletAddress, challenge)` digest is atomically claimed in the replay store until `timestamp + MAX_TIMESTAMP_AGE_MS`, rejecting duplicate or concurrent replays within the skew window with `401 unauthorized` (`Replayed wallet signature`).
+- Clients issuing multiple identical requests within the same millisecond can include a signed `x-wallet-nonce` header (`1–128` printable ASCII chars excluding `:`).
+- Multi-instance deployments can share replay state across replicas via PostgreSQL (`WALLET_AUTH_REPLAY_STORE=postgres`, backed by `wallet_auth_replays`) or by injecting a custom `WalletReplayStore` via `setWalletReplayStore()`.
 
 ## Submission Idempotency
 
@@ -88,15 +91,19 @@ Every client or wallet integrating with Heliobond onboarding must take the retur
 ```
 
 ### 1. Simulate
+
 Call Soroban RPC `simulateTransaction(tx)` to calculate gas/resource limits, storage footprint, and required authorization entries.
 
 ### 2. Assemble
+
 Call `rpc.assembleTransaction(tx, simulationResponse)` (or `server.prepareTransaction(tx)`) to generate the prepared transaction populated with resource fees and the Soroban data footprint.
 
 ### 3. Sign
+
 Sign the assembled transaction with the source account's private key (`Keypair` or hardware wallet).
 
 ### 4. Submit
+
 Submit the signed transaction to the Stellar network via `server.sendTransaction(signedTx)`.
 
 ---
